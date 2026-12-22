@@ -178,22 +178,22 @@ final class ForwardProcessor {
 
         Failure dispatch(AppConfig config, Login primaryLogin, Login backupLogin) {
             boolean useBackup = usesBackup(config);
-            boolean requireBoth = useBackup && AppConfig.STRATEGY_ALL.equals(config.dispatchStrategy);
+            String strategy = useBackup ? config.dispatchStrategy : AppConfig.STRATEGY_PRIMARY_ONLY;
             // In failover mode even a backup-only acceptance is terminal, including after a
             // crash between marking that channel and finalizing the history transaction.
-            if (deliveryComplete(deliveredMask, requireBoth)) {
+            if (deliveryComplete(deliveredMask, strategy)) {
                 return null;
             }
             Failure primary = null;
             if ((deliveredMask & PRIMARY) == 0) {
                 primary = send(config.primaryProfile(), primaryLogin);
             }
-            if (!useBackup || deliveryComplete(deliveredMask, requireBoth)
+            if (!useBackup || deliveryComplete(deliveredMask, strategy)
                     || (deliveredMask & BACKUP) != 0) {
                 return primary;
             }
             Failure backup = send(config.backupProfile(), backupLogin);
-            if (deliveryComplete(deliveredMask, requireBoth)) {
+            if (deliveryComplete(deliveredMask, strategy)) {
                 return null;
             }
             // A failed login on one channel must not impose a six-hour delay on a transient
@@ -228,9 +228,11 @@ final class ForwardProcessor {
         }
     }
 
-    static boolean deliveryComplete(int deliveredMask, boolean requireBoth) {
+    static boolean deliveryComplete(int deliveredMask, String strategy) {
         int accepted = deliveredMask & (PRIMARY | BACKUP);
-        return requireBoth ? accepted == (PRIMARY | BACKUP) : accepted != 0;
+        if (AppConfig.STRATEGY_ALL.equals(strategy)) return accepted == (PRIMARY | BACKUP);
+        if (AppConfig.STRATEGY_FAILOVER.equals(strategy)) return accepted != 0;
+        return (accepted & PRIMARY) != 0;
     }
 
     static final class Failure {

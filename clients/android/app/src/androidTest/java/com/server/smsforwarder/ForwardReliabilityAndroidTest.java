@@ -63,6 +63,30 @@ public final class ForwardReliabilityAndroidTest {
     }
 
     @Test
+    public void proofTracksOneSuccessfulBroadcastAcrossRetriesAndChanges() {
+        long start = System.currentTimeMillis();
+        AppConfig.startSmsTrial(context);
+        long trialStart = AppConfig.smsEvidence(context, start).trialStart;
+        long received = trialStart + 1_000L;
+        long now = received + 2_000L;
+        AppConfig.setSmsReceived(context, received);
+        AppConfig.setSmsForwarded(context, 0, now);
+        assertFalse(AppConfig.smsEvidence(context, now).trialAccepted());
+        AppConfig.setSmsForwarded(context, trialStart - 1L, received + 100L);
+        assertFalse(AppConfig.smsEvidence(context, now).trialAccepted());
+        AppConfig.setSmsForwarded(context, received, received + 200L);
+        AppConfig.setSmsForwarded(context, trialStart - 1L, now);
+        SmsEvidence proof = AppConfig.smsEvidence(context, now);
+        assertTrue(proof.trialAccepted());
+        assertEquals(received, proof.verifiedReceipt);
+        assertEquals(received + 200L, proof.verifiedAcceptance);
+        AppConfig.resetSmsProof(context);
+        AppConfig.setSmsForwarded(context, start - 1L, now);
+        assertFalse(AppConfig.smsEvidence(context, now).hasProof());
+        assertFalse(AppConfig.smsEvidence(context, now).trialActive());
+    }
+
+    @Test
     public void missingOrCancelledReservationCanRecoverWithoutRestartingProcess() throws Exception {
         WorkManager manager = WorkManager.getInstance(
                 InstrumentationRegistry.getInstrumentation().getTargetContext());
@@ -158,6 +182,27 @@ public final class ForwardReliabilityAndroidTest {
         assertEquals("SUCCESS", history.status);
         assertEquals(now, history.succeededAt);
         assertEquals(0L, history.lastAttemptAt);
+    }
+
+    @Test
+    public void backupOnlyAcceptanceStillNeedsPrimaryWhenBackupIsDisabledOrPrimaryIsRequired() {
+        for (boolean enabled : new boolean[]{false, true}) {
+            configure(true, AppConfig.STRATEGY_ALL);
+            assertTrue(queue.enqueueTest());
+            long now = System.currentTimeMillis();
+            QueueItem item = queue.claimReady(now, 1).get(0);
+            queue.markDelivered(item.id, 2, now);
+            queue.markRetry(item.id, 1, now);
+            configure(enabled, enabled ? AppConfig.STRATEGY_PRIMARY_ONLY : AppConfig.STRATEGY_ALL);
+            AtomicInteger primaryCalls = new AtomicInteger();
+            process(1, (profile, row) -> {
+                assertEquals("primary.invalid", profile.host);
+                primaryCalls.incrementAndGet();
+            });
+            assertEquals(1, primaryCalls.get());
+            assertEquals(0, queue.count());
+            assertEquals("SUCCESS", queue.recentHistory(1).get(0).status);
+        }
     }
 
     @Test

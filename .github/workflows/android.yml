@@ -70,8 +70,9 @@ jobs:
         run: |
           set -euo pipefail
           image="system-images;android-35;google_apis;x86_64"
-          sdkmanager "emulator" "$image"
-          avdmanager create avd --name yanjian_ci --package "$image" --device pixel_6 <<<"no"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" --install "platform-tools" "emulator" "$image"
+          "$tools/avdmanager" create avd --name yanjian_ci --package "$image" --device pixel_6 <<<"no"
           # Restrict acceleration access to this job's user on the ephemeral hosted VM.
           sudo chown "$(id -u)" /dev/kvm
 
@@ -80,9 +81,10 @@ jobs:
           ANDROID_SERIAL: emulator-5554
         run: |
           set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           adb start-server
           "$ANDROID_HOME/emulator/emulator" @yanjian_ci -port 5554 -no-window -no-snapshot \
-            -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on >"$RUNNER_TEMP/avd.log" 2>&1 &
+            -no-audio -no-boot-anim -gpu swiftshader -accel on >"$RUNNER_TEMP/avd.log" 2>&1 &
           emulator_pid=$!
           trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true' EXIT
           for attempt in {1..150}; do

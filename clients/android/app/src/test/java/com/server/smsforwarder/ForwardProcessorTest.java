@@ -48,12 +48,20 @@ public final class ForwardProcessorTest {
 
     @Test
     public void acceptedFailoverDoesNotResendPrimaryWhileDualDeliveryStillRequiresBoth() {
-        assertFalse(ForwardProcessor.deliveryComplete(0, false));
-        assertTrue(ForwardProcessor.deliveryComplete(1, false));
-        assertTrue(ForwardProcessor.deliveryComplete(2, false));
-        assertFalse(ForwardProcessor.deliveryComplete(1, true));
-        assertFalse(ForwardProcessor.deliveryComplete(2, true));
-        assertTrue(ForwardProcessor.deliveryComplete(3, true));
+        assertFalse(ForwardProcessor.deliveryComplete(0, AppConfig.STRATEGY_FAILOVER));
+        assertTrue(ForwardProcessor.deliveryComplete(1, AppConfig.STRATEGY_FAILOVER));
+        assertTrue(ForwardProcessor.deliveryComplete(2, AppConfig.STRATEGY_FAILOVER));
+        assertFalse(ForwardProcessor.deliveryComplete(1, AppConfig.STRATEGY_ALL));
+        assertFalse(ForwardProcessor.deliveryComplete(2, AppConfig.STRATEGY_ALL));
+        assertTrue(ForwardProcessor.deliveryComplete(3, AppConfig.STRATEGY_ALL));
+    }
+
+    @Test
+    public void primaryOnlyNeverTreatsAnOldBackupAcceptanceAsComplete() {
+        assertFalse(ForwardProcessor.deliveryComplete(0, AppConfig.STRATEGY_PRIMARY_ONLY));
+        assertFalse(ForwardProcessor.deliveryComplete(2, AppConfig.STRATEGY_PRIMARY_ONLY));
+        assertTrue(ForwardProcessor.deliveryComplete(1, AppConfig.STRATEGY_PRIMARY_ONLY));
+        assertTrue(ForwardProcessor.deliveryComplete(3, AppConfig.STRATEGY_PRIMARY_ONLY));
     }
 
     @Test

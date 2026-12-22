@@ -16,6 +16,7 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** The instrumentation suite only runs on a disposable test device. */
 public final class HistoryUiAndroidTest {
@@ -36,7 +37,10 @@ public final class HistoryUiAndroidTest {
                     .putExtra("visual_test_mode", true)
                     .putExtra("visual_test_destination", UiDestination.HISTORY);
             activity = runner.startActivitySync(intent);
-            View root = activity.getWindow().getDecorView();
+            Activity launched = activity;
+            AtomicReference<View> decor = new AtomicReference<>();
+            runner.runOnMainSync(() -> decor.set(launched.getWindow().getDecorView()));
+            View root = decor.get();
             waitFor(runner, root, "example-" + HistoryPage.SIZE, false);
             waitFor(runner, root, "已过滤", true);
             waitFor(runner, root, "下一页", true);

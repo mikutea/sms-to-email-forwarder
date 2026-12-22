@@ -37,6 +37,16 @@ final class SmtpProfile {
         this.recipientsText = recipientsText;
     }
 
+    boolean sameLogin(SmtpProfile other) {
+        return host.equals(other.host) && port == other.port && security.equals(other.security)
+                && username.equals(other.username) && password.equals(other.password);
+    }
+
+    boolean sameDelivery(SmtpProfile other) {
+        return sameLogin(other) && fromAddress.equals(other.fromAddress)
+                && recipients().equals(other.recipients());
+    }
+
     List<String> recipients() {
         if (recipientsText == null || recipientsText.trim().isEmpty()) {
             return Collections.emptyList();
@@ -88,7 +98,7 @@ final class SmtpProfile {
         }
         for (String recipient : recipients) {
             if (!EMAIL.matcher(recipient).matches()) {
-                return name + "收件邮箱格式不正确：" + recipient;
+                return name + "收件邮箱格式不正确";
             }
         }
         return null;

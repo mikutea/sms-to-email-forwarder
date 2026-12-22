@@ -1,6 +1,7 @@
 package com.server.smsforwarder;
 
 import android.content.Context;
+import android.os.SystemClock;
 
 import androidx.annotation.NonNull;
 import androidx.work.Worker;
@@ -14,42 +15,36 @@ public final class ForwardWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        Context context = getApplicationContext();
         try {
-            boolean urgent = ForwardScheduler.isUrgent(getInputData());
-            if (urgent) {
-                // The worker now owns the one reserved urgent slot. A burst that arrives while it
-                // runs can reserve exactly one successor; the worker's own drain request will
-                // coalesce with that same slot.
-                ForwardScheduler.acknowledgeUrgentWork(
-                        getApplicationContext(),
-                        ForwardScheduler.urgentReservationToken(getInputData()));
+            if (!ForwardScheduler.isUrgent(getInputData())) {
+                // Delayed SMTP jobs persisted by older releases become wake-ups. Only the urgent
+                // chain sends, so an old six-hour backoff cannot block a new message or race it.
+                long startedAt = SystemClock.elapsedRealtime();
+                ForwardScheduler.awaitPersistence(
+                        context, ForwardScheduler.scheduleFromQueue(context), startedAt);
+                return Result.success();
+            }
+            ForwardScheduler.acknowledgeUrgentWork(
+                    context, ForwardScheduler.urgentReservationToken(getInputData()));
+            if (isStopped()) {
+                ForwardScheduler.scheduleEnqueueRecovery(context);
+                return Result.success();
             }
             ForwardProcessor.ProcessResult result = ForwardProcessor.processReady(
-                    getApplicationContext(),
-                    1,
-                    urgent);
-            if (urgent) {
-                if (result.processed > 0 && result.hasReady) {
-                    // Urgent work never carries a delayed retry, so new SMS can only wait behind
-                    // another active SMTP attempt rather than an old backoff timer.
-                    ForwardScheduler.scheduleUrgentSuccessorFromQueue(getApplicationContext());
-                } else if (result.hasPending && !result.hasReady) {
-                    // A tiny wake-up worker owns the delay and later appends an immediate urgent
-                    // worker. It never joins the normal SMTP chain, where an older six-hour
-                    // backoff request could otherwise block this SMS's 30-second retry.
-                    ForwardScheduler.scheduleUrgentRetryFromQueue(getApplicationContext());
-                }
-            } else if (result.hasPending) {
-                // Delayed retries stay in the normal chain. APPEND_OR_REPLACE appends behind an
-                // active normal worker instead of replacing an SMTP delivery in flight.
-                ForwardScheduler.scheduleSuccessorFromQueue(getApplicationContext());
+                    context, ForwardProcessor.MAX_LOCAL_BATCH, true);
+            if (result.hasReady || result.hasPending) {
+                long startedAt = SystemClock.elapsedRealtime();
+                ForwardScheduler.awaitPersistence(
+                        context, ForwardScheduler.scheduleSuccessor(context, result), startedAt);
             }
             return Result.success();
         } catch (RuntimeException error) {
-            AppConfig.setStatus(
-                    getApplicationContext(),
-                    "后台发送发生本地错误：" + ForwardProcessor.safeMessage(error));
-            return Result.retry();
+            // A WorkManager retry here would hold every appended SMS behind the worker's backoff.
+            // Recover independently, respecting any outstanding database lease.
+            ForwardScheduler.scheduleEnqueueRecovery(context);
+            AppConfig.setStatus(context, "后台发送发生本地错误：" + error.getClass().getSimpleName());
+            return Result.success();
         }
     }
 }

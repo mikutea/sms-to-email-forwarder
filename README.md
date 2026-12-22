@@ -24,7 +24,7 @@ Android 6.0 and later are supported. APK-compatible HarmonyOS devices require de
 
 [下载最新稳定版 APK](https://github.com/mikutea/sms-to-email-forwarder/releases/latest/download/yanjian-v1.1.1.apk) · [查看发布说明](docs/release-notes/1.1.1.md) · [安装与后台设置](docs/harmonyos-4-install.md)
 
-> 当前没有比 `v1.1.1` 更新的测试版。Beta 用户可以直接覆盖安装稳定版；邮箱配置、规则、权限、旅行守护状态、待发队列和本机历史会保留。历史 Beta 仍可在 [Releases](https://github.com/mikutea/sms-to-email-forwarder/releases) 中查看。
+> 当前测试版为 [`v1.2.0-beta.1`](https://github.com/mikutea/sms-to-email-forwarder/releases/tag/v1.2.0-beta.1)。[下载 Beta APK](https://github.com/mikutea/sms-to-email-forwarder/releases/download/v1.2.0-beta.1/yanjian-v1.2.0-beta.1.apk) · [查看测试版说明](docs/release-notes/1.2.0-beta.1.md)。从官方 v1.1.1 升级请直接覆盖安装，保留原有邮箱配置、规则、队列和本机记录。请勿卸载或清除应用数据。数据库升级后不支持直接降级到 v1.1.1。
 
 ## 应用截图
 
@@ -98,7 +98,17 @@ SIM 新短信
 
 如需邮件成功后同步系统短信已读状态，可在“设置 → 隐私与安全”单独开启并授予通知使用权。该授权范围由 Android 系统定义，可能允许查看其他应用通知；雁笺只在短信已成功投递后临时匹配默认短信应用通知。为兼容正文脱敏规则，开启功能后仅把原短信最多 16 个规范化字符作为 Keystore 加密匹配线索保存在待发队列中；不会把其他通知正文写入队列、历史或诊断报告。
 
-详见 [SMTP 配置与安全](docs/smtp-configuration.md)、[旅行守护验收](docs/travel-mode.md)、[隐私与安全](docs/privacy-and-security.md) 和 [平台支持边界](docs/platform-support.md)。
+详见 [华为设备设置](docs/harmonyos-4-install.md)、[SMTP 配置与安全](docs/smtp-configuration.md)、[旅行守护验收](docs/travel-mode.md)、[隐私与安全](docs/privacy-and-security.md) 和 [平台支持边界](docs/platform-support.md)。
+
+### 华为手机能转发普通短信，为什么验证码没有转发？
+
+先看系统自带的「信息」里有没有这条短信，再查雁笺的「记录」。
+
+- **系统有短信，雁笺没有记录**。在仍兼容 Android APK 的 HarmonyOS 4.x 及以下版本，打开系统自带的 **「信息」→ 右上角「⋮」→「设置」→「验证码安全保护」**。开启时，系统可能不把验证码短信交给第三方应用。即使雁笺选了「全部短信」，也只能处理系统实际送达的广播。[华为官方说明（第 4 项）](https://consumer.huawei.com/cn/support/content/zh-cn16124378/)
+- **雁笺有「已过滤」记录**。查看该条记录的原因，并核对「规则」中的短信类型、SIM 卡和时段。新安装默认排除验证码。正文脱敏也会影响邮件中显示的内容。
+- **雁笺有待发或成功记录**。待发时检查网络和 SMTP 状态。SMTP 成功只说明邮件服务器已接受，请再检查收件箱和垃圾邮件。
+
+该开关是系统级保护。关闭后，其他已获短信权限的应用也可能接触验证码。请根据自有设备和收件邮箱的安全性决定是否关闭。雁笺不会替你更改开关，也不会补读此前未收到的短信。排查时请勿在 Issue、截图或日志中提供验证码和短信原文。
 
 ## 开源许可
 

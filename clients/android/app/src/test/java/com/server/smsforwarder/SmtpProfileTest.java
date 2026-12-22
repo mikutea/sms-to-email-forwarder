@@ -28,7 +28,7 @@ public final class SmtpProfileTest {
                 "secret",
                 "sender@example.com",
                 "not-an-email");
-        assertEquals("主通道收件邮箱格式不正确：not-an-email", invalid.validate());
+        assertEquals("主通道收件邮箱格式不正确", invalid.validate());
     }
 
     @Test

@@ -55,7 +55,23 @@ public final class EmailFormatterTest {
 
         assertTrue(EmailFormatter.format(test).subject.contains("SMTP 测试成功"));
         assertTrue(EmailFormatter.format(test).html.contains("SMTP 自检"));
-        assertTrue(EmailFormatter.format(heartbeat).subject.contains("旅行守护心跳正常"));
+        assertTrue(EmailFormatter.format(heartbeat).subject.contains("旅行守护心跳"));
+        assertFalse(EmailFormatter.format(heartbeat).subject.contains("正常"));
+        assertFalse(EmailFormatter.format(heartbeat).plainText.contains("应用接收"));
         assertTrue(EmailFormatter.format(heartbeat).html.contains("旅行守护心跳"));
+    }
+
+    @Test
+    public void separatesSmsTimestampFromBroadcastArrivalInBothParts() {
+        long sent = 1_700_000_000_000L;
+        long arrived = sent + 7_200_000L;
+        QueueItem item = new QueueItem("sample", QueueItem.KIND_SMS, sent,
+                "example", "synthetic", 0, 0, 0, "", arrived);
+        EmailFormatter.Content content = EmailFormatter.format(item);
+        assertTrue(content.plainText.contains("短信时间：" + EmailFormatter.formatTime(sent)));
+        assertTrue(content.plainText.contains("应用接收：" + EmailFormatter.formatTime(arrived)));
+        assertTrue(content.html.contains(EmailFormatter.formatTime(sent)));
+        assertTrue(content.html.contains(EmailFormatter.formatTime(arrived)));
+        assertTrue(EmailFormatter.formatTime(0).equals("未记录"));
     }
 }

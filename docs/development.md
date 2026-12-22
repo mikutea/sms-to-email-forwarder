@@ -7,14 +7,14 @@
 - Android SDK Platform 35
 - Android Build Tools 35.0.0
 
-构建命令：
+本地构建命令（请仅连接隔离测试模拟器，仪器测试会重置测试应用的队列和历史）：
 
 ```powershell
 cd clients/android
-.\gradlew.bat --no-daemon testDebugUnitTest lintDebug assembleDebug assembleRelease
+.\gradlew.bat --no-daemon clean testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest assembleRelease verifyReleaseMailHandlers connectedDebugAndroidTest
 ```
 
-Linux CI 使用对应的 `./gradlew` 命令。
+Linux CI 使用对应的 `./gradlew` 命令。PR 和主分支另在 Android 15 / API 35 临时模拟器上运行完整检查，测试只使用合成数据和模拟 SMTP 发送器。
 
 ## 服务器共享工作区
 
@@ -31,4 +31,4 @@ Linux CI 使用对应的 `./gradlew` 命令。
 
 ## 版本状态
 
-`v0.2.0-beta.1` 已通过本地 JVM 单元测试、Android Lint、Debug 和 Release APK 构建。合并前 GitHub Actions 必须在 Pull Request 的准确 HEAD 上重复执行同一组检查。目标手机验收完成前不创建稳定版标签或公开签名 Release。
+合并前须核对 PR 当前提交的 GitHub Actions 与审查结果。开发版本号不代表已发布，公开资产以 GitHub Releases 为准。目标手机验收完成前不创建稳定版标签。

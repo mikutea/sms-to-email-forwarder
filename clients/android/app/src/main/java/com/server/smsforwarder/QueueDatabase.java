@@ -3,18 +3,32 @@ package com.server.smsforwarder;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
+import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
+import java.nio.BufferUnderflowException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
+import javax.crypto.BadPaddingException;
+import javax.crypto.IllegalBlockSizeException;
+
 final class QueueDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "forward_queue.db";
-    private static final int DATABASE_VERSION = 8;
+    private static final int DATABASE_VERSION = 9;
     private static final long CLAIM_LEASE_MS = 5L * 60L * 1000L;
+    private static final long QUARANTINE_RECHECK_MS = 60L * 60L * 1000L;
+    private static final int MAX_BAD_ROWS_PER_CLAIM = 4;
+    private static final int MAX_RETRY_BYPASSES = 3;
+    private static final String READY = "next_attempt_at <= ? AND lease_until <= ?";
+    // An authentication cooldown can defer delivery before an SMTP attempt was made.
+    // Preserve that distinction even when the user clears the separate history table.
+    private static final String RETRY = "(attempts > 0 OR delivered_mask <> 0 "
+            + "OR quarantined <> 0 OR lease_until > 0 OR deferred <> 0)";
     private static final int MAX_SMS_ROWS = 500;
     private static final int MAX_NON_SMS_ROWS = 50;
     private static final int MAX_PENDING_ROWS = MAX_SMS_ROWS + MAX_NON_SMS_ROWS;
@@ -35,15 +49,16 @@ final class QueueDatabase extends SQLiteOpenHelper {
         if (instance == null) {
             synchronized (QueueDatabase.class) {
                 if (instance == null) {
-                    instance = new QueueDatabase(context.getApplicationContext());
+                    instance = new QueueDatabase(context.getApplicationContext(), DATABASE_NAME);
                 }
             }
         }
         return instance;
     }
 
-    private QueueDatabase(Context context) {
-        super(context, DATABASE_NAME, null, DATABASE_VERSION);
+    // Tests pass null to keep synthetic queues in an isolated, in-memory database.
+    QueueDatabase(Context context, String name) {
+        super(context, name, null, DATABASE_VERSION);
         applicationContext = context.getApplicationContext();
     }
 
@@ -63,6 +78,10 @@ final class QueueDatabase extends SQLiteOpenHelper {
                 + "delivered_mask INTEGER NOT NULL DEFAULT 0,"
                 + "read_link_generation INTEGER NOT NULL DEFAULT 0,"
                 + "smtp_accepted_at INTEGER NOT NULL DEFAULT 0,"
+                + "enqueued_at INTEGER NOT NULL DEFAULT 0,"
+                + "quarantined INTEGER NOT NULL DEFAULT 0,"
+                + "deferred INTEGER NOT NULL DEFAULT 0,"
+                + "retry_bypasses INTEGER NOT NULL DEFAULT 0,"
                 + "created_at INTEGER NOT NULL"
                 + ")");
         db.execSQL("CREATE INDEX pending_messages_next_idx "
@@ -112,21 +131,46 @@ final class QueueDatabase extends SQLiteOpenHelper {
                         "ALTER TABLE message_history "
                                 + "ADD COLUMN succeeded_at INTEGER NOT NULL DEFAULT 0");
             }
-            // Older schemas did not preserve SMTP acceptance separately from later detail
-            // updates. Backfill the best available timestamp once; all new deliveries record
-            // the exact acceptance transition without being moved by read-receipt settlement.
-            db.execSQL(
-                    "UPDATE message_history SET succeeded_at = updated_at "
-                            + "WHERE status = 'SUCCESS' AND succeeded_at = 0");
+            // Before v8 a later read-receipt update could overwrite the only timestamp.
+            // Keep those successes in history without inventing an SMTP acceptance time.
             createHistorySuccessIndex(db);
+        }
+        if (oldVersion < 9) {
+            db.execSQL("ALTER TABLE pending_messages ADD COLUMN enqueued_at INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("ALTER TABLE pending_messages ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("ALTER TABLE pending_messages ADD COLUMN deferred INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("ALTER TABLE pending_messages ADD COLUMN retry_bypasses INTEGER NOT NULL DEFAULT 0");
+            if (oldVersion >= 4) {
+                // Earlier databases created the current history table above.
+                db.execSQL("ALTER TABLE message_history ADD COLUMN kind TEXT NOT NULL DEFAULT 'unknown'");
+                db.execSQL("ALTER TABLE message_history ADD COLUMN local_received_at INTEGER NOT NULL DEFAULT 0");
+                db.execSQL("ALTER TABLE message_history ADD COLUMN enqueued_at INTEGER NOT NULL DEFAULT 0");
+                db.execSQL("ALTER TABLE message_history ADD COLUMN last_attempt_at INTEGER NOT NULL DEFAULT 0");
+            }
+            // A retained queue row identifies its kind. Sender, SIM slot and ciphertext do
+            // not distinguish SMS from device reports once that row has been removed.
+            db.execSQL("UPDATE message_history SET kind = 'sms' WHERE status = 'FILTERED' "
+                    + "OR id IN (SELECT id FROM pending_read_receipts)");
+            db.execSQL("UPDATE message_history SET kind = (SELECT kind FROM pending_messages "
+                    + "WHERE id = message_history.id) WHERE id IN (SELECT id FROM pending_messages)");
+            if (oldVersion >= 6) {
+                db.execSQL("UPDATE message_history SET local_received_at = "
+                        + "(SELECT created_at FROM pending_messages WHERE id = message_history.id) "
+                        + "WHERE kind = 'sms' AND id IN (SELECT id FROM pending_messages)");
+                db.execSQL("UPDATE message_history SET local_received_at = "
+                        + "(SELECT received_at FROM pending_read_receipts WHERE id = message_history.id) "
+                        + "WHERE local_received_at = 0 AND id IN (SELECT id FROM pending_read_receipts)");
+            }
+            if (oldVersion == 8) {
+                db.execSQL("ALTER TABLE delivery_success_minutes RENAME TO legacy_success_minutes");
+            }
             createSuccessStatsTable(db);
-            db.execSQL(
-                    "INSERT OR REPLACE INTO delivery_success_minutes "
-                            + "(bucket_start, success_count) "
-                            + "SELECT (succeeded_at / 60000) * 60000, COUNT(*) "
-                            + "FROM message_history "
-                            + "WHERE status = 'SUCCESS' AND succeeded_at > 0 "
-                            + "GROUP BY (succeeded_at / 60000) * 60000");
+            if (oldVersion == 8) {
+                // A minute may contain mixed kinds or successes already pruned from history.
+                db.execSQL("INSERT INTO delivery_success_minutes (bucket_start, kind, success_count) "
+                        + "SELECT bucket_start, 'unknown', success_count FROM legacy_success_minutes");
+                db.execSQL("DROP TABLE legacy_success_minutes");
+            }
         }
     }
 
@@ -198,7 +242,7 @@ final class QueueDatabase extends SQLiteOpenHelper {
         try (Cursor cursor = database.query(
                 "pending_messages",
                 new String[]{"id", "sender_encrypted", "body_encrypted", "match_clue_encrypted"},
-                "kind = ? AND lease_until <= ?",
+                "kind = ? AND lease_until <= ? AND quarantined = 0",
                 new String[]{QueueItem.KIND_HEARTBEAT, Long.toString(now)},
                 null,
                 null,
@@ -234,7 +278,11 @@ final class QueueDatabase extends SQLiteOpenHelper {
             values.put("match_clue_encrypted", encryptedClue);
             values.put("sim_slot", -1);
             values.put("attempts", 0);
-            values.put("next_attempt_at", now);
+            long enqueuedAt = System.currentTimeMillis();
+            values.put("enqueued_at", enqueuedAt);
+            values.put("next_attempt_at", enqueuedAt);
+            values.put("deferred", 0);
+            values.put("retry_bypasses", 0);
             values.put("lease_until", 0L);
             values.put("delivered_mask", 0);
             values.put("smtp_accepted_at", 0L);
@@ -247,7 +295,8 @@ final class QueueDatabase extends SQLiteOpenHelper {
             if (updated != 1) {
                 return false;
             }
-            upsertHistory(id, now, safeTitle, safeBody, -1, "QUEUED", 0, "等待发送");
+            upsertHistory(id, now, safeTitle, safeBody, -1, "QUEUED", 0, "等待发送",
+                    QueueItem.KIND_HEARTBEAT, 0L, enqueuedAt);
             database.setTransactionSuccessful();
             return true;
         } finally {
@@ -296,7 +345,10 @@ final class QueueDatabase extends SQLiteOpenHelper {
             values.put("match_clue_encrypted", encryptedMatchClue);
             values.put("sim_slot", simSlot);
             values.put("attempts", 0);
-            values.put("next_attempt_at", System.currentTimeMillis());
+            long enqueuedAt = System.currentTimeMillis();
+            values.put("enqueued_at", enqueuedAt);
+            values.put("next_attempt_at", enqueuedAt);
+            values.put("deferred", QueueItem.KIND_SMS.equals(kind) && localReceivedAt <= 0L ? 1 : 0);
             values.put("lease_until", 0L);
             values.put("delivered_mask", 0);
             values.put("read_link_generation", readLinkGeneration);
@@ -308,7 +360,8 @@ final class QueueDatabase extends SQLiteOpenHelper {
                     values,
                     SQLiteDatabase.CONFLICT_IGNORE) != -1;
             if (inserted) {
-                upsertHistory(id, receivedAt, sender, body, simSlot, "QUEUED", 0, "等待发送");
+                upsertHistory(id, receivedAt, sender, body, simSlot, "QUEUED", 0, "等待发送",
+                        kind, QueueItem.KIND_SMS.equals(kind) ? localReceivedAt : 0L, enqueuedAt);
             }
             database.setTransactionSuccessful();
             return inserted ? EnqueueResult.INSERTED : EnqueueResult.DUPLICATE;
@@ -323,24 +376,43 @@ final class QueueDatabase extends SQLiteOpenHelper {
 
     synchronized List<QueueItem> claimReady(long now, int limit, boolean prioritizeSms) {
         List<QueueItem> items = new ArrayList<>();
+        if (limit <= 0) {
+            return items;
+        }
+        int badRows = 0;
+        int newSmsClaims = 0;
+        String order = prioritizeSms
+                ? "CASE WHEN retry_bypasses >= " + MAX_RETRY_BYPASSES + " THEN 0 "
+                + "WHEN kind = 'sms' AND NOT " + RETRY + " THEN 1 "
+                + "WHEN kind = 'sms' THEN 2 ELSE 3 END, next_attempt_at, created_at, rowid"
+                : "created_at, rowid";
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
         try (Cursor cursor = database.query(
                 "pending_messages",
-                new String[]{"id", "kind", "received_at", "sender_encrypted", "body_encrypted", "sim_slot", "attempts", "delivered_mask", "match_clue_encrypted", "created_at", "read_link_generation", "smtp_accepted_at"},
-                "next_attempt_at <= ? AND lease_until <= ?",
+                new String[]{"id", "kind", "received_at", "sender_encrypted", "body_encrypted",
+                        "sim_slot", "attempts", "delivered_mask", "match_clue_encrypted",
+                        "created_at", "read_link_generation", "smtp_accepted_at", RETRY},
+                READY,
                 new String[]{Long.toString(now), Long.toString(now)},
                 null,
                 null,
-                prioritizeSms
-                        ? "CASE WHEN kind = '" + QueueItem.KIND_SMS
-                        + "' THEN 0 ELSE 1 END, created_at ASC"
-                        : "created_at ASC",
-                Integer.toString(limit))) {
-            while (cursor.moveToNext()) {
+                order,
+                Integer.toString(Math.min(MAX_PENDING_ROWS, limit) + MAX_BAD_ROWS_PER_CLAIM))) {
+            while (items.size() < limit && badRows < MAX_BAD_ROWS_PER_CLAIM && cursor.moveToNext()) {
                 String id = cursor.getString(0);
+                String sender = decryptField(cursor.getString(3));
+                String body = decryptField(cursor.getString(4));
+                String clue = decryptField(cursor.getString(8));
+                if (sender == null || body == null || clue == null) {
+                    quarantine(database, id, now, cursor.getInt(6));
+                    badRows++;
+                    continue;
+                }
                 ContentValues claim = new ContentValues();
                 claim.put("lease_until", now + CLAIM_LEASE_MS);
+                claim.put("quarantined", 0);
+                claim.put("retry_bypasses", 0);
                 int updated = database.update(
                         "pending_messages",
                         claim,
@@ -349,26 +421,66 @@ final class QueueDatabase extends SQLiteOpenHelper {
                 if (updated != 1) {
                     continue;
                 }
+                if (prioritizeSms && QueueItem.KIND_SMS.equals(cursor.getString(1))
+                        && cursor.getInt(12) == 0) {
+                    newSmsClaims++;
+                }
                 updateHistory(id, "SENDING", cursor.getInt(6), "正在连接 SMTP");
                 items.add(new QueueItem(
                         id,
                         cursor.getString(1),
                         cursor.getLong(2),
-                        CryptoStore.decrypt(cursor.getString(3)),
-                        CryptoStore.decrypt(cursor.getString(4)),
+                        sender,
+                        body,
                         cursor.getInt(5),
                         cursor.getInt(6),
                         cursor.getInt(7),
-                        CryptoStore.decrypt(cursor.getString(8)),
+                        clue,
                         cursor.getLong(9),
                         cursor.getLong(10),
                         cursor.getLong(11)));
+            }
+            if (newSmsClaims > 0) {
+                // Workers normally claim one row. Give the oldest ready retry a turn after
+                // three overtakes, even if intervening workers run in different processes.
+                database.execSQL("UPDATE pending_messages SET retry_bypasses = retry_bypasses + ? "
+                        + "WHERE id = (SELECT id FROM pending_messages WHERE " + READY
+                        + " AND " + RETRY + " ORDER BY next_attempt_at, created_at, rowid LIMIT 1)",
+                        new Object[]{newSmsClaims, now, now});
             }
             database.setTransactionSuccessful();
         } finally {
             database.endTransaction();
         }
         return items;
+    }
+
+    private static String decryptField(String ciphertext) {
+        try {
+            return CryptoStore.decrypt(ciphertext);
+        } catch (IllegalStateException failure) {
+            // CryptoStore wraps both malformed records and service/key failures. Its explicit
+            // invalid-format check throws a plain GeneralSecurityException. Propagate provider,
+            // key access and I/O failures so WorkManager backs off without quarantining the queue.
+            Throwable cause = failure.getCause();
+            if (cause instanceof BufferUnderflowException || cause instanceof IllegalArgumentException
+                    || cause instanceof BadPaddingException || cause instanceof IllegalBlockSizeException
+                    || (cause != null && cause.getClass() == GeneralSecurityException.class)) {
+                return null;
+            }
+            throw failure;
+        }
+    }
+
+    private static void quarantine(SQLiteDatabase database, String id, long now, int attempts) {
+        ContentValues values = new ContentValues();
+        values.put("quarantined", 1);
+        values.put("retry_bypasses", 0);
+        values.put("next_attempt_at", now + QUARANTINE_RECHECK_MS);
+        values.put("lease_until", 0L);
+        database.update("pending_messages", values, "id = ?", new String[]{id});
+        updateHistoryLocked(database, id, "RETRY_WAIT", attempts,
+                "本机密文暂时无法读取，已隔离保留，1 小时后自动重试");
     }
 
     synchronized void markRetry(String id, int attempts, long nextAttemptAt) {
@@ -378,6 +490,7 @@ final class QueueDatabase extends SQLiteOpenHelper {
     synchronized void markRetry(String id, int attempts, long nextAttemptAt, String detail) {
         ContentValues values = new ContentValues();
         values.put("attempts", attempts);
+        values.put("deferred", 1);
         values.put("next_attempt_at", nextAttemptAt);
         values.put("lease_until", 0L);
         getWritableDatabase().update(
@@ -392,6 +505,13 @@ final class QueueDatabase extends SQLiteOpenHelper {
                 detail + " · 下次自动重试 " + new java.text.SimpleDateFormat(
                         "MM-dd HH:mm", java.util.Locale.getDefault())
                         .format(new java.util.Date(nextAttemptAt)));
+    }
+
+    synchronized void markAttemptStarted(String id, long startedAt) {
+        ContentValues values = new ContentValues();
+        values.put("last_attempt_at", startedAt);
+        getWritableDatabase().update("message_history", values,
+                "id = ? AND status = 'SENDING'", new String[]{id});
     }
 
     synchronized long markDelivered(String id, int deliveredMask) {
@@ -425,9 +545,19 @@ final class QueueDatabase extends SQLiteOpenHelper {
             String id, int attempts, String detail, long succeededAt) {
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
-        try {
-            recordSuccessfulDeliveryLocked(database, succeededAt);
-            updateHistoryLocked(database, id, "SUCCESS", attempts, detail, succeededAt);
+        try (Cursor cursor = database.query(
+                "pending_messages", new String[]{"kind", "smtp_accepted_at"},
+                "id = ?", new String[]{id}, null, null, null)) {
+            // A repeated finalization or a user-cleared queue cannot add a second success.
+            if (!cursor.moveToFirst()) {
+                database.setTransactionSuccessful();
+                return;
+            }
+            long acceptedAt = cursor.getLong(1) > 0L ? cursor.getLong(1) : succeededAt;
+            if (acceptedAt > 0L) {
+                recordSuccessfulDeliveryLocked(database, acceptedAt, cursor.getString(0));
+            }
+            updateHistoryLocked(database, id, "SUCCESS", attempts, detail, acceptedAt);
             database.delete("pending_messages", "id = ?", new String[]{id});
             database.setTransactionSuccessful();
         } finally {
@@ -442,27 +572,60 @@ final class QueueDatabase extends SQLiteOpenHelper {
             String body,
             int simSlot,
             String detail) {
-        upsertHistory(id, receivedAt, sender, body, simSlot, "FILTERED", 0, detail);
+        recordFiltered(id, receivedAt, 0L, sender, body, simSlot, detail);
+    }
+
+    synchronized void recordFiltered(
+            String id,
+            long receivedAt,
+            long localReceivedAt,
+            String sender,
+            String body,
+            int simSlot,
+            String detail) {
+        upsertHistory(id, receivedAt, sender, body, simSlot, "FILTERED", 0, detail,
+                QueueItem.KIND_SMS, localReceivedAt, 0L);
+    }
+
+    synchronized long filteredCount() {
+        return DatabaseUtils.queryNumEntries(
+                getReadableDatabase(), "message_history", "status = 'FILTERED'", null);
     }
 
     synchronized long successfulDeliveryCount(long startInclusive, long endExclusive) {
+        return successfulDeliveryCount(startInclusive, endExclusive, null);
+    }
+
+    synchronized long successfulDeliveryCount(long startInclusive, long endExclusive, String kind) {
         if (endExclusive <= startInclusive) {
             return 0;
         }
-        try (Cursor cursor = getReadableDatabase().rawQuery(
+        String start = Long.toString(startInclusive);
+        String end = Long.toString(endExclusive);
+        return DatabaseUtils.longForQuery(getReadableDatabase(),
                 "SELECT COALESCE(SUM(success_count), 0) FROM delivery_success_minutes "
-                        + "WHERE bucket_start >= ? AND bucket_start < ?",
-                new String[]{
-                        Long.toString(startInclusive),
-                        Long.toString(endExclusive)
-                })) {
-            return cursor.moveToFirst() ? cursor.getLong(0) : 0L;
-        }
+                        + "WHERE bucket_start >= ? AND bucket_start < ?"
+                        + (kind == null ? "" : " AND kind = ?"),
+                kind == null ? new String[]{start, end} : new String[]{start, end, kind});
     }
 
     List<HistoryItem> recentHistory(int limit) {
+        return historyPage(0, Math.max(1, limit), 0);
+    }
+
+    List<HistoryItem> historyPage(int filter, int limit, int offset) {
+        String selection;
+        switch (filter) {
+            case 1: selection = "status IN ('QUEUED','SENDING','RETRY_WAIT')"; break;
+            case 2: selection = "status = 'SUCCESS'"; break;
+            case 3: selection = "status = 'FILTERED'"; break;
+            default: selection = null;
+        }
         boolean cleanupDeferred = false;
         List<HistoryItem> items = new ArrayList<>();
+        if (limit <= 0) {
+            return items;
+        }
         synchronized (SmsReadFeature.operationLock()) {
             synchronized (this) {
                 // Vendor power managers may defer WorkManager well past the logical receipt TTL.
@@ -478,23 +641,37 @@ final class QueueDatabase extends SQLiteOpenHelper {
                 }
                 try (Cursor cursor = getReadableDatabase().query(
                         "message_history",
-                        new String[]{"id", "received_at", "sender_encrypted", "body_encrypted", "sim_slot", "status", "attempts", "detail"},
+                        new String[]{"id", "received_at", "sender_encrypted", "body_encrypted",
+                                "sim_slot", "status", "attempts", "detail", "kind",
+                                "local_received_at", "enqueued_at", "last_attempt_at",
+                                // A second channel can still be retrying after first acceptance.
+                                "COALESCE(NULLIF((SELECT smtp_accepted_at FROM pending_messages "
+                                        + "WHERE id = message_history.id), 0), succeeded_at)"},
+                        selection,
                         null,
                         null,
                         null,
-                        null,
-                        "updated_at DESC",
-                        Integer.toString(Math.max(1, Math.min(limit, 200))))) {
+                        "updated_at DESC, rowid DESC",
+                        Math.max(0, offset) + "," + Math.min(limit, 200))) {
                     while (cursor.moveToNext()) {
+                        String sender = decryptField(cursor.getString(2));
+                        String body = decryptField(cursor.getString(3));
+                        boolean available = sender != null && body != null;
                         items.add(new HistoryItem(
                                 cursor.getString(0),
                                 cursor.getLong(1),
-                                CryptoStore.decrypt(cursor.getString(2)),
-                                CryptoStore.decrypt(cursor.getString(3)),
+                                available ? sender : "内容不可用",
+                                available ? body : "本机密文暂时无法读取",
                                 cursor.getInt(4),
                                 cursor.getString(5),
                                 cursor.getInt(6),
-                                cursor.getString(7)));
+                                cursor.getString(7),
+                                cursor.getString(8),
+                                cursor.getLong(9),
+                                cursor.getLong(10),
+                                cursor.getLong(11),
+                                cursor.getLong(12),
+                                available));
                     }
                 }
             }
@@ -525,6 +702,10 @@ final class QueueDatabase extends SQLiteOpenHelper {
     }
 
     boolean requeue(HistoryItem item) {
+        if (!item.contentAvailable || !QueueItem.KIND_SMS.equals(item.kind)
+                || !"SUCCESS".equals(item.status)) {
+            return false;
+        }
         synchronized (SmsReadFeature.operationLock()) {
             synchronized (this) {
                 removeReadReceipt(item.id);
@@ -552,6 +733,19 @@ final class QueueDatabase extends SQLiteOpenHelper {
                 null)) {
             return cursor.moveToFirst() ? cursor.getInt(0) : 0;
         }
+    }
+
+    synchronized int quarantinedCount() {
+        return (int) DatabaseUtils.queryNumEntries(
+                getReadableDatabase(), "pending_messages", "quarantined = 1", null);
+    }
+
+    synchronized long oldestPendingSmsAt() {
+        // Manual resends intentionally have no local SMS receipt. Their wait starts at enqueue.
+        return DatabaseUtils.longForQuery(getReadableDatabase(),
+                "SELECT COALESCE(MIN(COALESCE(NULLIF(created_at, 0), NULLIF(enqueued_at, 0))), 0) "
+                        + "FROM pending_messages WHERE kind = ?",
+                new String[]{QueueItem.KIND_SMS});
     }
 
     synchronized PendingStats pendingStats() {
@@ -630,7 +824,7 @@ final class QueueDatabase extends SQLiteOpenHelper {
         try (Cursor cursor = getReadableDatabase().query(
                 "pending_messages",
                 new String[]{"id"},
-                "next_attempt_at <= ? AND lease_until <= ?",
+                READY,
                 new String[]{Long.toString(now), Long.toString(now)},
                 null,
                 null,
@@ -689,11 +883,17 @@ final class QueueDatabase extends SQLiteOpenHelper {
                         new String[]{"id", "received_at", "sender_encrypted", "match_clue_encrypted", "expires_at"},
                         null, null, null, null, "received_at ASC", Integer.toString(MAX_READ_RECEIPTS))) {
                     while (cursor.moveToNext()) {
+                        String sender = decryptField(cursor.getString(2));
+                        String clue = decryptField(cursor.getString(3));
+                        if (sender == null || clue == null) {
+                            // Never dispatch an unreadable match. Its original expiry still applies.
+                            continue;
+                        }
                         requests.add(new ReadReceiptRequest(
                                 cursor.getString(0),
                                 cursor.getLong(1),
-                                CryptoStore.decrypt(cursor.getString(2)),
-                                CryptoStore.decrypt(cursor.getString(3)),
+                                sender,
+                                clue,
                                 cursor.getLong(4)));
                     }
                 }
@@ -845,10 +1045,16 @@ final class QueueDatabase extends SQLiteOpenHelper {
             int simSlot,
             String status,
             int attempts,
-            String detail) {
+            String detail,
+            String kind,
+            long localReceivedAt,
+            long enqueuedAt) {
         ContentValues values = new ContentValues();
         values.put("id", id);
         values.put("received_at", receivedAt);
+        values.put("kind", kind);
+        values.put("local_received_at", localReceivedAt);
+        values.put("enqueued_at", enqueuedAt);
         values.put("sender_encrypted", CryptoStore.encrypt(sender == null ? "未知发件人" : sender));
         values.put("body_encrypted", CryptoStore.encrypt(body == null ? "" : body));
         values.put("sim_slot", simSlot);
@@ -865,7 +1071,7 @@ final class QueueDatabase extends SQLiteOpenHelper {
                 "id NOT IN (SELECT id FROM pending_messages) "
                         + "AND id NOT IN (SELECT id FROM pending_read_receipts) "
                         + "AND id NOT IN (SELECT id FROM message_history "
-                        + "ORDER BY updated_at DESC LIMIT " + MAX_HISTORY_ROWS + ")",
+                        + "ORDER BY updated_at DESC, rowid DESC LIMIT " + MAX_HISTORY_ROWS + ")",
                 null);
         getWritableDatabase().delete(
                 "message_history",
@@ -915,6 +1121,10 @@ final class QueueDatabase extends SQLiteOpenHelper {
         database.execSQL("CREATE TABLE IF NOT EXISTS message_history ("
                 + "id TEXT PRIMARY KEY,"
                 + "received_at INTEGER NOT NULL,"
+                + "kind TEXT NOT NULL DEFAULT 'unknown',"
+                + "local_received_at INTEGER NOT NULL DEFAULT 0,"
+                + "enqueued_at INTEGER NOT NULL DEFAULT 0,"
+                + "last_attempt_at INTEGER NOT NULL DEFAULT 0,"
                 + "sender_encrypted TEXT NOT NULL,"
                 + "body_encrypted TEXT NOT NULL,"
                 + "sim_slot INTEGER NOT NULL,"
@@ -936,25 +1146,27 @@ final class QueueDatabase extends SQLiteOpenHelper {
 
     private static void createSuccessStatsTable(SQLiteDatabase database) {
         database.execSQL("CREATE TABLE IF NOT EXISTS delivery_success_minutes ("
-                + "bucket_start INTEGER PRIMARY KEY,"
-                + "success_count INTEGER NOT NULL"
+                + "bucket_start INTEGER NOT NULL,"
+                + "kind TEXT NOT NULL,"
+                + "success_count INTEGER NOT NULL,"
+                + "PRIMARY KEY (bucket_start, kind)"
                 + ")");
     }
 
     private static void recordSuccessfulDeliveryLocked(
-            SQLiteDatabase database, long succeededAt) {
-        long safeSucceededAt = succeededAt > 0L ? succeededAt : System.currentTimeMillis();
-        long bucketStart = Math.floorDiv(safeSucceededAt, 60_000L) * 60_000L;
+            SQLiteDatabase database, long succeededAt, String kind) {
+        long bucketStart = succeededAt / 60_000L * 60_000L;
         ContentValues values = new ContentValues();
         values.put("bucket_start", bucketStart);
+        values.put("kind", kind);
         values.put("success_count", 1L);
         long inserted = database.insertWithOnConflict(
                 "delivery_success_minutes", null, values, SQLiteDatabase.CONFLICT_IGNORE);
         if (inserted == -1L) {
             database.execSQL(
                     "UPDATE delivery_success_minutes "
-                            + "SET success_count = success_count + 1 WHERE bucket_start = ?",
-                    new Object[]{bucketStart});
+                            + "SET success_count = success_count + 1 WHERE bucket_start = ? AND kind = ?",
+                    new Object[]{bucketStart, kind});
         }
         database.delete(
                 "delivery_success_minutes",
@@ -1005,7 +1217,7 @@ final class QueueDatabase extends SQLiteOpenHelper {
 
     private static boolean hasPendingKind(SQLiteDatabase database, String kind) {
         try (Cursor cursor = database.query(
-                "pending_messages", new String[]{"id"}, "kind = ?",
+                "pending_messages", new String[]{"id"}, "kind = ? AND quarantined = 0",
                 new String[]{kind}, null, null, null, "1")) {
             return cursor.moveToFirst();
         }

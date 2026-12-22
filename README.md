@@ -24,7 +24,7 @@ Android 6.0 and later are supported. APK-compatible HarmonyOS devices require de
 
 [下载最新稳定版 APK](https://github.com/mikutea/sms-to-email-forwarder/releases/latest/download/yanjian-v1.1.1.apk) · [查看发布说明](docs/release-notes/1.1.1.md) · [安装与后台设置](docs/harmonyos-4-install.md)
 
-> 当前没有比 `v1.1.1` 更新的测试版。Beta 用户可以直接覆盖安装稳定版；邮箱配置、规则、权限、旅行守护状态、待发队列和本机历史会保留。历史 Beta 仍可在 [Releases](https://github.com/mikutea/sms-to-email-forwarder/releases) 中查看。
+> 当前测试版为 [`v1.2.0-beta.1`](https://github.com/mikutea/sms-to-email-forwarder/releases/tag/v1.2.0-beta.1)。[下载 Beta APK](https://github.com/mikutea/sms-to-email-forwarder/releases/download/v1.2.0-beta.1/yanjian-v1.2.0-beta.1.apk) · [查看测试版说明](docs/release-notes/1.2.0-beta.1.md)。从官方 v1.1.1 升级请直接覆盖安装，保留原有邮箱配置、规则、队列和本机记录。请勿卸载或清除应用数据。数据库升级后不支持直接降级到 v1.1.1。
 
 ## 应用截图
 

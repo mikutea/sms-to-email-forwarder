@@ -1,0 +1,79 @@
+package com.server.smsforwarder;
+
+import static org.junit.Assert.assertTrue;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.content.Intent;
+import android.os.SystemClock;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
+
+import androidx.test.platform.app.InstrumentationRegistry;
+
+import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** The instrumentation suite only runs on a disposable test device. */
+public final class HistoryUiAndroidTest {
+    @Test
+    public void canReachOlderFilteredItemsThenReturnToNewestPage() {
+        Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        Context context = runner.getTargetContext();
+        QueueDatabase database = QueueDatabase.get(context);
+        database.clearHistory();
+        Activity activity = null;
+        try {
+            for (int i = 0; i <= HistoryPage.SIZE; i++) {
+                database.recordFiltered("sample-" + i, 1000L + i, 2000L + i,
+                        "sample", "example-" + i, -1, "synthetic");
+            }
+            Intent intent = new Intent(context, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra("visual_test_mode", true)
+                    .putExtra("visual_test_destination", UiDestination.HISTORY);
+            activity = runner.startActivitySync(intent);
+            View root = activity.getWindow().getDecorView();
+            waitFor(runner, root, "example-" + HistoryPage.SIZE, false);
+            waitFor(runner, root, "已过滤", true);
+            waitFor(runner, root, "下一页", true);
+            waitFor(runner, root, "第 2 页", false);
+            waitFor(runner, root, "example-0", false);
+            waitFor(runner, root, "上一页", true);
+            waitFor(runner, root, "第 1 页", false);
+            waitFor(runner, root, "example-" + HistoryPage.SIZE, false);
+        } finally {
+            if (activity != null) runner.runOnMainSync(activity::finish);
+            database.clearHistory();
+        }
+    }
+
+    private static void waitFor(Instrumentation runner, View root, String label, boolean click) {
+        AtomicBoolean matched = new AtomicBoolean();
+        long deadline = SystemClock.elapsedRealtime() + 10_000;
+        while (!matched.get() && SystemClock.elapsedRealtime() < deadline) {
+            runner.runOnMainSync(() -> {
+                View target = find(root, label, click);
+                if (target != null) matched.set(!click || target.performClick());
+            });
+            if (!matched.get()) SystemClock.sleep(50);
+        }
+        assertTrue("Missing view " + label, matched.get());
+    }
+
+    private static View find(View view, String label, boolean click) {
+        if (view instanceof TextView && label.contentEquals(((TextView) view).getText())
+                && (!click || (view.isClickable() && view.isEnabled()))) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View match = find(group.getChildAt(i), label, click);
+                if (match != null) return match;
+            }
+        }
+        return null;
+    }
+}

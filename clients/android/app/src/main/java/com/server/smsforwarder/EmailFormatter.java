@@ -9,8 +9,7 @@ final class EmailFormatter {
     }
 
     static Content format(QueueItem item) {
-        String time = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.getDefault())
-                .format(new Date(item.receivedAt));
+        String time = formatTime(item.receivedAt);
         String label = kindLabel(item.kind);
         String sender = safeValue(item.sender, "未知发件人");
         String body = safeValue(item.body, "（无正文）");
@@ -21,7 +20,7 @@ final class EmailFormatter {
         if (QueueItem.KIND_TEST.equals(item.kind)) {
             subject = "[雁笺] SMTP 测试成功";
         } else if (QueueItem.KIND_HEARTBEAT.equals(item.kind)) {
-            subject = "[雁笺] 旅行守护心跳正常";
+            subject = "[雁笺] 旅行守护心跳";
         } else if (QueueItem.KIND_ALERT.equals(item.kind)) {
             subject = "[雁笺提醒] " + safeSubject(sender);
         } else {
@@ -33,10 +32,11 @@ final class EmailFormatter {
                 .append("================================\n")
                 .append(QueueItem.KIND_SMS.equals(item.kind) ? "发件人：" : "来源：")
                 .append(sender).append('\n')
-                .append(QueueItem.KIND_SMS.equals(item.kind) ? "接收时间：" : "生成时间：")
+                .append(QueueItem.KIND_SMS.equals(item.kind) ? "短信时间：" : "生成时间：")
                 .append(time).append('\n');
         if (QueueItem.KIND_SMS.equals(item.kind)) {
-            plain.append("卡槽：").append(sim).append('\n');
+            plain.append("应用接收：").append(formatTime(item.localReceivedAt)).append('\n')
+                    .append("卡槽：").append(sim).append('\n');
         }
         plain.append('\n').append(body).append('\n')
                 .append("\n--------------------------------\n")
@@ -66,13 +66,19 @@ final class EmailFormatter {
         return new Content(subject, plain.toString(), html);
     }
 
+    static String formatTime(long time) {
+        return time <= 0L ? "未记录" : new SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.getDefault())
+                .format(new Date(time));
+    }
+
     private static String metadataHtml(QueueItem item, String sender, String time, String sim) {
         StringBuilder html = new StringBuilder();
         html.append(metadataRow(
                 QueueItem.KIND_SMS.equals(item.kind) ? "发件人" : "来源", sender));
         html.append(metadataRow(
-                QueueItem.KIND_SMS.equals(item.kind) ? "接收时间" : "生成时间", time));
+                QueueItem.KIND_SMS.equals(item.kind) ? "短信时间" : "生成时间", time));
         if (QueueItem.KIND_SMS.equals(item.kind)) {
+            html.append(metadataRow("应用接收", formatTime(item.localReceivedAt)));
             html.append(metadataRow("卡槽", sim));
         }
         return html.toString();

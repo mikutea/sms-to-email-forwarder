@@ -1,6 +1,7 @@
 package com.server.smsforwarder;
 
 import android.content.Context;
+import android.os.SystemClock;
 
 import androidx.annotation.NonNull;
 import androidx.work.Worker;
@@ -20,7 +21,10 @@ public final class ForwardRetryWakeupWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
-        ForwardScheduler.schedule(getApplicationContext());
+        Context context = getApplicationContext();
+        long startedAt = SystemClock.elapsedRealtime();
+        ForwardScheduler.awaitPersistence(
+                context, ForwardScheduler.scheduleFromQueue(context), startedAt);
         return Result.success();
     }
 }

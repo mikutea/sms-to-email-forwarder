@@ -41,3 +41,59 @@ jobs:
           path: clients/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+  emulator-api35:
+    # The PR job tests its actual head. Run again on the merged main commit.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: clients/android
+    steps:
+      - name: Check out the proposed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify Gradle wrapper
+        uses: gradle/actions/wrapper-validation@4733eaac7c1b0da527e4206b7671e0061de1ce37 # v6
+
+      - name: Create a disposable Android 15 device
+        run: |
+          set -euo pipefail
+          image="system-images;android-35;google_apis;x86_64"
+          sdkmanager "emulator" "$image"
+          avdmanager create avd --name yanjian_ci --package "$image" --device pixel_6 <<<"no"
+          # Restrict acceleration access to this job's user on the ephemeral hosted VM.
+          sudo chown "$(id -u)" /dev/kvm
+
+      - name: Verify Android client with synthetic data
+        env:
+          ANDROID_SERIAL: emulator-5554
+        run: |
+          set -euo pipefail
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" @yanjian_ci -port 5554 -no-window -no-snapshot \
+            -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on >"$RUNNER_TEMP/avd.log" 2>&1 &
+          emulator_pid=$!
+          trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..150}; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "Emulator exited before boot"
+              exit 1
+            fi
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          adb shell input keyevent 82
+          ./gradlew --no-daemon clean testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest assembleRelease verifyReleaseMailHandlers connectedDebugAndroidTest

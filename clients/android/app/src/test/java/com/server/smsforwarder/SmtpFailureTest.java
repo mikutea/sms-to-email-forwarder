@@ -98,6 +98,13 @@ public final class SmtpFailureTest {
     }
 
     @Test
+    public void temporaryRecipientRejectionIsNotAPermanentAddressFailure() {
+        MessagingException error = new javax.mail.SendFailedException("450 synthetic temporary failure");
+        assertTrue(SmtpFailure.describeForRecord(error).contains("SMTP-450"));
+        assertFalse(SmtpFailure.describeForRecord(error).contains("synthetic"));
+    }
+
+    @Test
     public void smtpPortNumberIsNotMistakenForReplyCode() {
         MessagingException error = new MessagingException("Could not open smtp.example.test, port 465");
         assertFalse(SmtpFailure.describeForRecord(error).contains("SMTP-465"));

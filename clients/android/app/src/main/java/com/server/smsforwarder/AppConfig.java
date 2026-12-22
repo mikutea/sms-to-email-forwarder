@@ -35,8 +35,13 @@ final class AppConfig {
     private static final String KEY_LAST_STATUS_AT = "last_status_at";
     private static final String KEY_LAST_SUCCESS_AT = "last_success_at";
     private static final String KEY_SMTP_VERIFICATION_STATE = "smtp_verification_state";
-    private static final String KEY_LAST_SMS_RECEIVED_AT = "last_sms_received_at";
-    private static final String KEY_LAST_SMS_FORWARDED_AT = "last_sms_forwarded_at";
+    // v1.1 stored an SMSC timestamp and an unrelated last success. Neither can prove
+    // that a broadcast was received and accepted during this test or configuration.
+    private static final String KEY_LAST_SMS_RECEIVED_AT = "last_broadcast_at";
+    private static final String KEY_PROOF_RECEIVED_AT = "accepted_sms_broadcast_at";
+    private static final String KEY_PROOF_ACCEPTED_AT = "accepted_sms_smtp_at";
+    private static final String KEY_PROOF_SINCE = "sms_proof_since";
+    private static final String KEY_TRIAL_START = "sms_trial_start";
 
     final String smtpHost;
     final int smtpPort;
@@ -333,16 +338,32 @@ final class AppConfig {
         prefs(context).edit().putLong(KEY_LAST_SMS_RECEIVED_AT, receivedAt).apply();
     }
 
-    static void setSmsForwarded(Context context) {
-        prefs(context).edit().putLong(KEY_LAST_SMS_FORWARDED_AT, System.currentTimeMillis()).apply();
+    static synchronized void setSmsForwarded(Context context, long localReceivedAt, long smtpAcceptedAt) {
+        SharedPreferences prefs = prefs(context);
+        // A delayed retry of an older SMS must never overwrite a more recent proof.
+        if (localReceivedAt <= prefs.getLong(KEY_PROOF_SINCE, 0L)
+                || localReceivedAt <= prefs.getLong(KEY_PROOF_RECEIVED_AT, 0L)
+                || smtpAcceptedAt < localReceivedAt) return;
+        prefs.edit().putLong(KEY_PROOF_RECEIVED_AT, localReceivedAt)
+                .putLong(KEY_PROOF_ACCEPTED_AT, smtpAcceptedAt).apply();
     }
 
-    static long getLastSmsReceivedAt(Context context) {
-        return prefs(context).getLong(KEY_LAST_SMS_RECEIVED_AT, 0L);
+    static synchronized void resetSmsProof(Context context) {
+        prefs(context).edit().putLong(KEY_PROOF_SINCE, System.currentTimeMillis())
+                .remove(KEY_PROOF_RECEIVED_AT).remove(KEY_PROOF_ACCEPTED_AT)
+                .remove(KEY_TRIAL_START).apply();
     }
 
-    static long getLastSmsForwardedAt(Context context) {
-        return prefs(context).getLong(KEY_LAST_SMS_FORWARDED_AT, 0L);
+    static void startSmsTrial(Context context) {
+        prefs(context).edit().putLong(KEY_TRIAL_START, System.currentTimeMillis()).apply();
+    }
+
+    static synchronized SmsEvidence smsEvidence(Context context, long now) {
+        SharedPreferences prefs = prefs(context);
+        return new SmsEvidence(now, prefs.getLong(KEY_TRIAL_START, 0L),
+                prefs.getLong(KEY_LAST_SMS_RECEIVED_AT, 0L),
+                prefs.getLong(KEY_PROOF_RECEIVED_AT, 0L),
+                prefs.getLong(KEY_PROOF_ACCEPTED_AT, 0L));
     }
 
     private static SharedPreferences prefs(Context context) {

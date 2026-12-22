@@ -3,6 +3,7 @@ package com.server.smsforwarder;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.SystemClock;
 import android.provider.Telephony;
 import android.telephony.SmsMessage;
 
@@ -19,20 +20,22 @@ public final class SmsReceiver extends BroadcastReceiver {
             return;
         }
         final long localReceivedAt = System.currentTimeMillis();
+        final long startedAt = SystemClock.elapsedRealtime();
         final PendingResult pendingResult = goAsync();
         final Context appContext = context.getApplicationContext();
         EXECUTOR.execute(() -> {
             try {
-                handle(appContext, intent, localReceivedAt);
+                handle(appContext, intent, localReceivedAt, startedAt);
             } catch (RuntimeException e) {
-                AppConfig.setStatus(appContext, "接收短信时发生本地错误：" + safeMessage(e));
+                ForwardScheduler.scheduleEnqueueRecovery(appContext);
+                AppConfig.setStatus(appContext, "接收短信时发生本地错误：" + e.getClass().getSimpleName());
             } finally {
                 pendingResult.finish();
             }
         });
     }
 
-    private static void handle(Context context, Intent intent, long localReceivedAt) {
+    private static void handle(Context context, Intent intent, long localReceivedAt, long startedAt) {
         AppConfig config = AppConfig.load(context);
         if (!config.enabled || !config.privacyConsent) {
             return;
@@ -44,36 +47,30 @@ public final class SmsReceiver extends BroadcastReceiver {
             return;
         }
 
-        String sender = parts[0].getDisplayOriginatingAddress();
-        if (sender == null || sender.trim().isEmpty()) {
-            sender = "未知发件人";
-        }
         StringBuilder body = new StringBuilder();
         boolean truncated = false;
         for (SmsMessage part : parts) {
-            if (part != null && part.getDisplayMessageBody() != null) {
-                String partBody = part.getDisplayMessageBody();
-                int remaining = MAX_SMS_BODY_CHARS - body.length();
-                if (remaining <= 0) {
-                    truncated = true;
-                    break;
-                }
-                if (partBody.length() > remaining) {
-                    body.append(partBody, 0, remaining);
-                    truncated = true;
-                    break;
-                }
-                body.append(partBody);
+            String partBody = part == null ? null : part.getDisplayMessageBody();
+            if (partBody == null || partBody.isEmpty()) {
+                AppConfig.setStatus(context, "短信分段不完整，已跳过转发");
+                return;
             }
+            int remaining = MAX_SMS_BODY_CHARS - body.length();
+            body.append(partBody, 0, Math.min(partBody.length(), remaining));
+            truncated |= partBody.length() > remaining;
+        }
+        String sender = parts[0].getDisplayOriginatingAddress();
+        if (sender == null || sender.trim().isEmpty()) {
+            sender = "未知发件人";
         }
         if (truncated) {
             body.append("\n（短信正文过长，已在本机截断）");
         }
         long receivedAt = parts[0].getTimestampMillis();
         if (receivedAt <= 0L) {
-            receivedAt = System.currentTimeMillis();
+            receivedAt = localReceivedAt;
         }
-        AppConfig.setSmsReceived(context, receivedAt);
+        AppConfig.setSmsReceived(context, localReceivedAt);
 
         int simSlot = extractSimSlot(intent);
         RuleConfig rules = RuleConfig.load(context);
@@ -87,7 +84,7 @@ public final class SmsReceiver extends BroadcastReceiver {
             String id = QueueDatabase.stableSmsId(sender, body.toString(), receivedAt, simSlot);
             String reason = decisionText(decision);
             QueueDatabase.get(context).recordFiltered(
-                    id, receivedAt, sender, body.toString(), simSlot, reason);
+                    id, receivedAt, localReceivedAt, sender, body.toString(), simSlot, reason);
             AppConfig.setStatus(context, reason);
             return;
         }
@@ -111,20 +108,19 @@ public final class SmsReceiver extends BroadcastReceiver {
             database.recordFiltered(
                     id,
                     receivedAt,
+                    localReceivedAt,
                     sender,
                     "（正文未保存：待发送队列已达到安全上限）",
                     simSlot,
                     "待发送队列已满，本条未入队；请恢复网络或清理队列");
             AppConfig.setStatus(context, "待发送队列已达到安全上限，本条短信未入队");
         }
-        if (result == QueueDatabase.EnqueueResult.INSERTED) {
-            // A new SMS must not wait behind an older delayed backoff request.
-            // Urgent work is serialized separately from the normal delayed-retry chain.
-            ForwardScheduler.schedule(context);
-        } else if (ForwardScheduler.shouldReconcileAfterDuplicate(result)) {
-            // The original broadcast may have died after committing the row but before scheduling
-            // it. A duplicate is therefore also a durable recovery signal for the existing queue.
-            ForwardScheduler.reconcile(context);
+        if (result == QueueDatabase.EnqueueResult.INSERTED
+                || ForwardScheduler.shouldReconcileAfterDuplicate(result)) {
+            // Keep goAsync alive until WorkManager has committed the request, including when a
+            // duplicate broadcast discovers a row left behind by an interrupted first broadcast.
+            ForwardScheduler.awaitPersistence(
+                    context, ForwardScheduler.scheduleFromQueue(context), startedAt);
         }
     }
 
@@ -160,14 +156,5 @@ public final class SmsReceiver extends BroadcastReceiver {
             }
         }
         return -1;
-    }
-
-    private static String safeMessage(Throwable error) {
-        String message = error.getMessage();
-        if (message == null || message.trim().isEmpty()) {
-            return error.getClass().getSimpleName();
-        }
-        message = message.replace('\r', ' ').replace('\n', ' ');
-        return message.length() > 120 ? message.substring(0, 120) : message;
     }
 }

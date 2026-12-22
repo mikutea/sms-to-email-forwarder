@@ -72,7 +72,7 @@ final class SmtpFailure {
         return "AUTH".equals(diagnosticCode(error));
     }
 
-    private static String diagnosticCode(Throwable error) {
+    static String diagnosticCode(Throwable error) {
         if (hasCause(error, AuthenticationFailedException.class)) return "AUTH";
         int replyCode = smtpReplyCode(error);
         if (replyCode == 530 || replyCode == 534 || replyCode == 535) return "AUTH";
@@ -102,8 +102,9 @@ final class SmtpFailure {
         if (messagesContain(error, "can't send command to smtp host",
                 "could not send command to smtp host")) return "CONNECTION-RESET";
         if (hasCause(error, SocketException.class)) return "CONNECTION-RESET";
+        if (replyCode >= 400 && replyCode < 500) return "SMTP-" + replyCode;
         if (hasCause(error, SendFailedException.class)) return "ADDRESS";
-        if (replyCode >= 400 && replyCode <= 599) return "SMTP-" + replyCode;
+        if (replyCode >= 500 && replyCode <= 599) return "SMTP-" + replyCode;
         if (hasCause(error, MessagingException.class)) return "SMTP-PROTOCOL";
         return "UNKNOWN";
     }

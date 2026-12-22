@@ -29,8 +29,11 @@ final class DeviceHealth {
     final int pendingCount;
     final PendingStats pendingStats;
     final long lastSuccessAt;
-    final long lastSmsReceivedAt;
-    final long lastSmsForwardedAt;
+    final SmsEvidence sms;
+    final int quarantined;
+    final long oldestPendingSms;
+    final long primaryRetryAt;
+    final long backupRetryAt;
     final String networkLabel;
     final boolean backgroundDataRestricted;
 
@@ -48,8 +51,11 @@ final class DeviceHealth {
             boolean charging,
             PendingStats pendingStats,
             long lastSuccessAt,
-            long lastSmsReceivedAt,
-            long lastSmsForwardedAt,
+            SmsEvidence sms,
+            int quarantined,
+            long oldestPendingSms,
+            long primaryRetryAt,
+            long backupRetryAt,
             String networkLabel,
             boolean backgroundDataRestricted) {
         this.smsPermission = smsPermission;
@@ -66,8 +72,11 @@ final class DeviceHealth {
         this.pendingStats = pendingStats;
         this.pendingCount = pendingStats.total;
         this.lastSuccessAt = lastSuccessAt;
-        this.lastSmsReceivedAt = lastSmsReceivedAt;
-        this.lastSmsForwardedAt = lastSmsForwardedAt;
+        this.sms = sms;
+        this.quarantined = quarantined;
+        this.oldestPendingSms = oldestPendingSms;
+        this.primaryRetryAt = primaryRetryAt;
+        this.backupRetryAt = backupRetryAt;
         this.networkLabel = networkLabel;
         this.backgroundDataRestricted = backgroundDataRestricted;
     }
@@ -83,7 +92,8 @@ final class DeviceHealth {
         PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
         boolean exempt = powerManager != null
                 && powerManager.isIgnoringBatteryOptimizations(context.getPackageName());
-        PendingStats pendingStats = QueueDatabase.get(context).pendingStats();
+        QueueDatabase db = QueueDatabase.get(context);
+        PendingStats pendingStats = db.pendingStats();
         return new DeviceHealth(
                 context.checkSelfPermission(Manifest.permission.RECEIVE_SMS)
                         == PackageManager.PERMISSION_GRANTED,
@@ -99,8 +109,12 @@ final class DeviceHealth {
                 battery.charging,
                 pendingStats,
                 AppConfig.getLastSuccessAt(context),
-                AppConfig.getLastSmsReceivedAt(context),
-                AppConfig.getLastSmsForwardedAt(context),
+                AppConfig.smsEvidence(context, System.currentTimeMillis()),
+                db.quarantinedCount(),
+                db.oldestPendingSmsAt(),
+                ForwardScheduler.authenticationRetryAt(context, false),
+                config.backupEnabled && !AppConfig.STRATEGY_PRIMARY_ONLY.equals(config.dispatchStrategy)
+                        ? ForwardScheduler.authenticationRetryAt(context, true) : 0L,
                 network.label,
                 network.backgroundRestricted);
     }
@@ -118,10 +132,28 @@ final class DeviceHealth {
         } else if (!smtpVerified) {
             blockers.add(smtpFailed ? "修复并重新测试 SMTP" : "测试并验证 SMTP");
         }
+        if (!connected) blockers.add(backgroundDataRestricted ? "允许后台联网" : "恢复可用网络");
+        if (primaryRetryAt > 0) blockers.add("核对主通道认证，预计 " + clock(primaryRetryAt) + " 后重试");
+        if (backupRetryAt > 0) blockers.add("核对备用通道认证，预计 " + clock(backupRetryAt) + " 后重试");
         if (!batteryExempt) blockers.add("允许忽略电池优化");
         if (!backgroundConfirmed) blockers.add("确认厂商后台启动设置");
-        if (lastSmsForwardedAt <= 0L) blockers.add("完成一次真实短信闭环测试");
+        if (quarantined > 0) blockers.add("查看 " + quarantined + " 条暂时无法解密的待发记录");
+        if (sms.overdue(oldestPendingSms)) blockers.add("检查已等待 5 分钟以上的短信");
+        if (!sms.hasProof()) blockers.add("用一条新短信验证接收和投递");
         return blockers;
+    }
+
+    String attention() {
+        List<String> blockers = travelBlockers();
+        if (!blockers.isEmpty()) return "请" + blockers.get(0);
+        if (sms.checkReception()) return "本轮试投尚未收到短信广播，请检查系统信息与转发权限";
+        if (!sms.recentProof()) return "近 24 小时没有新的短信投递验证，建议锁屏试投";
+        return "";
+    }
+
+    private static String clock(long timestamp) {
+        return timestamp <= 0 ? "未记录" : new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                .format(new Date(timestamp));
     }
 
     String summary() {
@@ -129,10 +161,7 @@ final class DeviceHealth {
                 ? "尚未成功"
                 : new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
                         .format(new Date(lastSuccessAt));
-        String realSms = lastSmsForwardedAt == 0L
-                ? "尚未通过"
-                : new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-                        .format(new Date(lastSmsForwardedAt));
+        String warning = attention();
         return "短信权限：" + yesNo(smsPermission)
                 + "\n自动转发：" + yesNo(forwardingEnabled)
                 + "\nSMTP 状态：" + smtpLabel
@@ -143,7 +172,12 @@ final class DeviceHealth {
                 + "\n华为后台设置：" + (backgroundConfirmed ? "用户已确认" : "尚未确认")
                 + "\n待发送：" + pendingCount + " 条（" + pendingStats.compactLabel() + "）"
                 + "\n最近 SMTP 成功：" + lastSuccess
-                + "\n真实短信闭环：" + realSms;
+                + "\n最近接收短信广播：" + clock(sms.lastReceivedAt)
+                + "\n最近成功短信的接收时间：" + clock(sms.verifiedReceipt)
+                + "\n该短信的 SMTP 接受时间：" + clock(sms.verifiedAcceptance)
+                + "\n暂时无法解密：" + quarantined + " 条"
+                + (oldestPendingSms > 0 ? "\n最早待发短信：" + clock(oldestPendingSms) : "")
+                + (warning.isEmpty() ? "" : "\n守护提示：" + warning);
     }
 
     private static BatterySnapshot readBattery(Context context) {

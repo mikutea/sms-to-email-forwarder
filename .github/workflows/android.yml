@@ -69,12 +69,21 @@ jobs:
       - name: Create a disposable Android 15 device
         run: |
           set -euo pipefail
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           image="system-images;android-35;google_apis;x86_64"
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           "$tools/sdkmanager" --install "platform-tools" "emulator" "$image"
           "$tools/avdmanager" create avd --name yanjian_ci --package "$image" --device pixel_6 <<<"no"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx yanjian_ci
           # Restrict acceleration access to this job's user on the ephemeral hosted VM.
           sudo chown "$(id -u)" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          if ! dpkg-query -W -f='${Status}' libpulse0 2>/dev/null | grep -q 'install ok installed'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libpulse0
+          fi
 
       - name: Verify Android client with synthetic data
         env:
@@ -83,19 +92,44 @@ jobs:
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           adb start-server
-          "$ANDROID_HOME/emulator/emulator" @yanjian_ci -port 5554 -no-window -no-snapshot \
-            -no-audio -no-boot-anim -gpu swiftshader -accel on >"$RUNNER_TEMP/avd.log" 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd yanjian_ci -port 5554 -no-window -no-snapshot \
+            -no-audio -no-boot-anim -no-metrics -camera-back none -gpu auto -feature -Vulkan \
+            -cores 2 -memory 2048 -partition-size 3072 >"$RUNNER_TEMP/avd.log" 2>&1 &
           emulator_pid=$!
           trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true' EXIT
+          boot_error() {
+            # Only report emulator startup categories. Never upload device logs.
+            grep -Eio 'lib[a-z0-9_.+-]+\.so[.0-9]*|error while loading shared libraries|not found|cannot open shared object file|not enough (space|disk)|insufficient disk space|no space left|missing emulator|unknown (avd|option)|invalid (gpu|option)|broken avd|requires hardware acceleration|permission denied|KVM is not installed|unsupported GPU|failed to initialize|segmentation fault|PANIC|FATAL' "$RUNNER_TEMP/avd.log" | sort -u || true
+            df -h "$RUNNER_TEMP" | awk 'NR == 2 { print "Available space: " $4 }'
+            exit 1
+          }
           for attempt in {1..150}; do
             if ! kill -0 "$emulator_pid" 2>/dev/null; then
-              echo "Emulator exited before boot"
-              exit 1
+              wait "$emulator_pid" || echo "Emulator exit code $?"
+              boot_error
             fi
             if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then break; fi
             sleep 2
           done
-          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 || boot_error
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
           adb shell input keyevent 82
           ./gradlew --no-daemon clean testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest assembleRelease verifyReleaseMailHandlers connectedDebugAndroidTest
+
+      - name: Summarize test counts without device logs
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          for name, folder in [("JVM", "test-results/testDebugUnitTest"),
+                               ("API 35", "outputs/androidTest-results/connected")]:
+              cases = [case for report in (Path("app/build") / folder).rglob("TEST-*.xml")
+                       for case in ET.parse(report).iter("testcase")]
+              failed = [test for test in cases if test.find("failure") is not None or test.find("error") is not None]
+              skipped = sum(test.find("skipped") is not None for test in cases)
+              print(f"{name}: {len(cases)} tests, {len(failed)} failed, {skipped} skipped")
+              if not cases or failed:
+                  raise SystemExit(1)
+          PY

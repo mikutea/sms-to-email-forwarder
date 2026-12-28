@@ -1,22 +1,46 @@
 package com.server.smsforwarder;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
 
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.net.SocketTimeoutException;
+import java.util.Collections;
 import java.nio.charset.StandardCharsets;
 import java.util.Properties;
 
 import javax.activation.CommandInfo;
 import javax.activation.CommandMap;
 import javax.activation.DataContentHandler;
+import javax.mail.Address;
 import javax.mail.MessagingException;
+import javax.mail.SendFailedException;
 import javax.mail.Session;
+import javax.mail.internet.InternetAddress;
 import javax.mail.internet.MimeMessage;
 
 public final class SmtpFailureAndroidTest {
+    @Test
+    public void testPartialReceiptAndLostAcknowledgmentRemainDistinctAndRedacted() throws Exception {
+        MessagingException partial = SmtpStageException.rejected(new SendFailedException(
+                "synthetic-reply", null, new Address[]{new InternetAddress("sent@example.invalid")},
+                new Address[]{new InternetAddress("wait@example.invalid")},
+                new Address[]{new InternetAddress("refused@example.invalid")}));
+        assertEquals(Collections.singletonList("sent@example.invalid"),
+                SmtpFailure.acceptedRecipients(partial));
+        assertFalse(SmtpFailure.mayHaveSubmitted(partial));
+        assertFalse(SmtpFailure.describeForRecord(partial).contains("@"));
+        MessagingException timeout = new MessagingException("synthetic-reply", new SocketTimeoutException());
+        assertFalse(SmtpFailure.mayHaveSubmitted(SmtpStageException.connect(timeout)));
+        String detail = SmtpFailure.describeForRecord(SmtpStageException.finalReplyLost(timeout));
+        assertTrue(detail.contains("DATA-ACK"));
+        assertTrue(detail.contains("重复"));
+        assertFalse(detail.contains("synthetic-reply"));
+    }
+
     @Test
     public void testSmtpReplyClassifierLoadsOnAndroidRuntime() {
         String message = SmtpFailure.describe(

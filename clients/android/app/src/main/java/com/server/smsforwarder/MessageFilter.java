@@ -15,14 +15,30 @@ final class MessageFilter {
         MODE_NOT_MATCHED,
         BODY_NOT_MATCHED,
         BODY_BLOCKED,
+        SIM_UNKNOWN,
         SIM_NOT_MATCHED,
         OUTSIDE_SCHEDULE
     }
 
-    private static final Pattern OTP_CODE = Pattern.compile("(?<!\\d)\\d{4,8}(?!\\d)");
+    private static final Pattern NUMERIC_CODE = Pattern.compile("(?<!\\d)\\d{4,8}(?!\\d)");
+    // Only whole 4–8 character tokens containing a digit are candidates. Avoid disclosing
+    // parts of a long reference number, an ordinary word, or an arbitrary number without a label.
+    private static final Pattern CODE_TOKEN = Pattern.compile(
+            "(?<![a-zA-Z0-9_])(?=[a-zA-Z0-9]{0,7}[0-9])[a-zA-Z0-9]{4,8}(?![a-zA-Z0-9_])");
     private static final Pattern OTP_KEYWORD = Pattern.compile(
-            "验证码|校验码|动态码|登录码|安全码|一次性密码|verification\\s*code|one[- ]?time|\\botp\\b",
+            "验证码|校验码|动态码|登录码|安全码|一次性密码|动态密码"
+                    + "|(?:verification|login|security|authentication)\\s*code"
+                    + "|one[- ]?time(?:\\s+(?:password|passcode|code))?"
+                    + "|(?<![a-z])otp(?![a-z])(?:\\s+code)?",
             Pattern.CASE_INSENSITIVE);
+    private static final int MAX_CODE_GAP = 18;
+    private static final String SEPARATOR = "[\\s:：=（）()【】\\[\\]“”\"'<>-]*";
+    private static final Pattern AFTER_LABEL = Pattern.compile(
+            SEPARATOR + "(?:(?:[为是]|is)" + SEPARATOR + ")?", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BEFORE_LABEL = Pattern.compile(
+            SEPARATOR + "(?:(?:[是为](?:您?的)?|(?:is|as)(?:\\s+(?:your|the))?|your)"
+                    + SEPARATOR + ")?", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SHORT_QUALIFIER = Pattern.compile("\\s+[a-zA-Z]{1,12}\\s+");
 
     private MessageFilter() {
     }
@@ -41,13 +57,13 @@ final class MessageFilter {
             String sender,
             String body,
             int simSlot,
-            long receivedAt,
+            long localReceivedAt,
             RuleConfig rules) {
-        if (!rules.isActiveAt(receivedAt)) {
+        if (!rules.isActiveAt(localReceivedAt)) {
             return Decision.OUTSIDE_SCHEDULE;
         }
         if (rules.simSlot >= 0 && rules.simSlot != simSlot) {
-            return Decision.SIM_NOT_MATCHED;
+            return simSlot < 0 ? Decision.SIM_UNKNOWN : Decision.SIM_NOT_MATCHED;
         }
         if (matchesSender(sender, rules.senderBlock)) {
             return Decision.SENDER_BLOCKED;
@@ -56,11 +72,10 @@ final class MessageFilter {
             return Decision.SENDER_NOT_ALLOWED;
         }
 
-        boolean otp = isLikelyOtp(body);
-        if (RuleConfig.MODE_OTP_ONLY.equals(rules.mode) && !otp) {
+        if (RuleConfig.MODE_OTP_ONLY.equals(rules.mode) && extractOtp(body) == null) {
             return Decision.MODE_NOT_MATCHED;
         }
-        if (RuleConfig.MODE_NON_OTP.equals(rules.mode) && otp) {
+        if (RuleConfig.MODE_NON_OTP.equals(rules.mode) && isLikelyOtp(body)) {
             return Decision.POSSIBLE_OTP;
         }
         if (matchesAny(body, splitTokens(rules.bodyExclude))) {
@@ -92,8 +107,8 @@ final class MessageFilter {
             return "（已按隐私设置隐藏短信正文）";
         }
         if (RuleConfig.CONTENT_CODE_ONLY.equals(rules.contentMode)) {
-            Matcher matcher = OTP_CODE.matcher(safeBody);
-            return matcher.find() ? "验证码：" + matcher.group() : "（未识别到验证码）";
+            String code = extractOtp(safeBody);
+            return code != null ? "验证码：" + code : "（未识别到验证码）";
         }
         if (RuleConfig.CONTENT_MASKED.equals(rules.contentMode)) {
             return safeBody.replaceAll("(?<!\\d)\\d{4,}(?!\\d)", "••••");
@@ -102,7 +117,56 @@ final class MessageFilter {
     }
 
     static boolean isLikelyOtp(String body) {
-        return body != null && OTP_KEYWORD.matcher(body).find() && OTP_CODE.matcher(body).find();
+        // Exclusion must remain conservative, including legacy numeric matches and ambiguous
+        // messages. Inclusion and code-only output require a uniquely identifiable code.
+        return body != null && OTP_KEYWORD.matcher(body).find()
+                && (NUMERIC_CODE.matcher(body).find() || CODE_TOKEN.matcher(body).find());
+    }
+
+    static String extractOtp(String body) {
+        if (body == null) return null;
+        Matcher labels = OTP_KEYWORD.matcher(body);
+        Matcher tokens = CODE_TOKEN.matcher(body).useTransparentBounds(true);
+        int best = 0;
+        String selected = null;
+        boolean ambiguous = false;
+        while (labels.find()) {
+            // Inspect a fixed-size neighborhood, even on long or repetitive untrusted input.
+            int reach = MAX_CODE_GAP + 8;
+            tokens.region(Math.max(0, labels.start() - reach),
+                    Math.min(body.length(), labels.end() + reach));
+            while (tokens.find()) {
+                int rank;
+                if (tokens.start() >= labels.end()) {
+                    String gap = body.substring(labels.end(), tokens.start());
+                    if (gap.length() > MAX_CODE_GAP) continue;
+                    if (AFTER_LABEL.matcher(gap).matches()) {
+                        rank = 3;
+                    } else if (SHORT_QUALIFIER.matcher(gap).matches()
+                            && !NUMERIC_CODE.matcher(tokens.group()).matches()) {
+                        rank = 1;
+                    } else {
+                        continue;
+                    }
+                } else if (tokens.end() <= labels.start()) {
+                    String gap = body.substring(tokens.end(), labels.start());
+                    if (gap.length() > MAX_CODE_GAP || !BEFORE_LABEL.matcher(gap).matches()) {
+                        continue;
+                    }
+                    rank = 2;
+                } else {
+                    continue;
+                }
+                if (rank > best) {
+                    best = rank;
+                    selected = tokens.group();
+                    ambiguous = false;
+                } else if (rank == best && !tokens.group().equals(selected)) {
+                    ambiguous = true;
+                }
+            }
+        }
+        return ambiguous ? null : selected;
     }
 
     static boolean senderAllowed(String sender, String allowlist) {

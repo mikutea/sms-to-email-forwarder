@@ -16,7 +16,8 @@ public final class BootReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         String action = intent.getAction();
         boolean alarm = ForwardScheduler.ACTION_RECONCILE_QUEUE.equals(action);
-        if (!alarm && !Intent.ACTION_BOOT_COMPLETED.equals(action)
+        boolean clockChanged = Intent.ACTION_TIME_CHANGED.equals(action);
+        if (!alarm && !clockChanged && !Intent.ACTION_BOOT_COMPLETED.equals(action)
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             return;
         }
@@ -35,7 +36,7 @@ public final class BootReceiver extends BroadcastReceiver {
                     }
                 }
                 Future<?> scheduled = ForwardScheduler.reconcile(app);
-                if (!alarm) {
+                if (!alarm && !clockChanged) {
                     if (TravelGuard.isEnabled(app)) {
                         TravelGuard.scheduleHeartbeat(app);
                     }

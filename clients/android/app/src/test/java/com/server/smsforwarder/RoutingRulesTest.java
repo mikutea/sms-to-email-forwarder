@@ -4,6 +4,8 @@ import static org.junit.Assert.assertEquals;
 
 import org.junit.Test;
 
+import java.util.Calendar;
+
 public final class RoutingRulesTest {
     private static RuleConfig rules(
             String mode,
@@ -67,6 +69,66 @@ public final class RoutingRulesTest {
                 MessageFilter.Decision.FORWARD,
                 MessageFilter.decide("10086", "验证码 123456", 1, 1L, config));
         assertEquals("验证码：123456", MessageFilter.transformBody("验证码 123456", config));
+    }
+
+    @Test
+    public void unknownSlotIsDistinctFromWrongSlotForExplicitRules() {
+        RuleConfig restricted = rules(RuleConfig.MODE_ALL, "", "", "", "", "",
+                false, 0, RuleConfig.CONTENT_FULL);
+        assertEquals(MessageFilter.Decision.SIM_UNKNOWN,
+                MessageFilter.decide("SYNTHETIC", "sample", -1, 1L, restricted));
+        assertEquals(MessageFilter.Decision.SIM_NOT_MATCHED,
+                MessageFilter.decide("SYNTHETIC", "sample", 1, 1L, restricted));
+        RuleConfig any = rules(RuleConfig.MODE_ALL, "", "", "", "", "",
+                false, -1, RuleConfig.CONTENT_FULL);
+        assertEquals(MessageFilter.Decision.FORWARD,
+                MessageFilter.decide("SYNTHETIC", "sample", -1, 1L, any));
+    }
+
+    @Test
+    public void localScheduleRespectsStartAndEndAndPreviousWeekday() {
+        Calendar local = Calendar.getInstance();
+        local.clear();
+        local.set(2026, Calendar.JANUARY, 12, 9, 5); // Monday
+        RuleConfig daytime = new RuleConfig(RuleConfig.MODE_ALL, "", "", "", "", "",
+                false, -1, true, 540, 1080, 1, RuleConfig.CONTENT_FULL);
+        assertEquals(MessageFilter.Decision.FORWARD,
+                MessageFilter.decide("SYNTHETIC", "sample", -1, local.getTimeInMillis(), daytime));
+        local.add(Calendar.MINUTE, -10);
+        assertEquals(MessageFilter.Decision.OUTSIDE_SCHEDULE,
+                MessageFilter.decide("SYNTHETIC", "sample", -1, local.getTimeInMillis(), daytime));
+        RuleConfig overnight = new RuleConfig(RuleConfig.MODE_ALL, "", "", "", "", "",
+                false, -1, true, 22 * 60, 9 * 60, 1 << 6, RuleConfig.CONTENT_FULL);
+        assertEquals(MessageFilter.Decision.FORWARD,
+                MessageFilter.decide("SYNTHETIC", "sample", -1, local.getTimeInMillis(), overnight));
+        local.add(Calendar.MINUTE, 5);
+        assertEquals(MessageFilter.Decision.OUTSIDE_SCHEDULE,
+                MessageFilter.decide("SYNTHETIC", "sample", -1, local.getTimeInMillis(), overnight));
+        assertEquals(MessageFilter.Decision.FORWARD,
+                MessageFilter.decide("SYNTHETIC", "sample", -1, local.getTimeInMillis(), daytime));
+    }
+
+    @Test
+    public void otpIncludesMixedCodesAndExclusionFailsClosedOnAmbiguity() {
+        RuleConfig only = rules(RuleConfig.MODE_OTP_ONLY, "", "", "", "", "",
+                false, -1, RuleConfig.CONTENT_CODE_ONLY);
+        RuleConfig exclude = rules(RuleConfig.MODE_NON_OTP, "", "", "", "", "",
+                false, -1, RuleConfig.CONTENT_FULL);
+        String mixed = "OTP example A1B2C3";
+        assertEquals(MessageFilter.Decision.FORWARD,
+                MessageFilter.decide("SYNTHETIC", mixed, -1, 1L, only));
+        assertEquals(MessageFilter.Decision.POSSIBLE_OTP,
+                MessageFilter.decide("SYNTHETIC", mixed, -1, 1L, exclude));
+        assertEquals("验证码：A1B2C3", MessageFilter.transformBody(mixed, only));
+        assertEquals("验证码：123456",
+                MessageFilter.transformBody("2026 fixture OTP 123456", only));
+        String ambiguous = "验证码为 111111，验证码为 222222";
+        assertEquals(MessageFilter.Decision.MODE_NOT_MATCHED,
+                MessageFilter.decide("SYNTHETIC", ambiguous, -1, 1L, only));
+        assertEquals(MessageFilter.Decision.POSSIBLE_OTP,
+                MessageFilter.decide("SYNTHETIC", ambiguous, -1, 1L, exclude));
+        assertEquals("（未识别到验证码）", MessageFilter.transformBody(ambiguous, only));
+        assertEquals("（未识别到验证码）", MessageFilter.transformBody("订单号 778899", only));
     }
 
     @Test

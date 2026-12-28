@@ -15,6 +15,9 @@ final class DiagnosticReport {
         DeviceHealth health = DeviceHealth.inspect(context);
         AppConfig app = AppConfig.load(context);
         RuleConfig rules = RuleConfig.load(context);
+        String notice = DeliveryNotice.summary(context, app, health.pendingCount,
+                QueueDatabase.get(context).shouldWarnCapacity());
+        String duplicates = SmsReceiver.duplicateSummary(context);
         return "雁笺脱敏诊断报告"
                 + "\n生成时间：" + format(System.currentTimeMillis())
                 + "\n应用版本：" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")"
@@ -22,9 +25,11 @@ final class DiagnosticReport {
                 + "\n设备：" + safe(Build.MANUFACTURER) + " " + safe(Build.MODEL)
                 + "\n\n运行状态"
                 + "\n" + health.summary()
+                + (duplicates.isEmpty() ? "" : "\n" + duplicates)
+                + (notice.isEmpty() ? "" : "\n" + notice)
                 + "\n旅行守护：" + yesNo(TravelGuard.isEnabled(context))
                 + "\n\n转发设置"
-                + "\n备用通道：" + yesNo(app.backupEnabled)
+                + "\n备用通道：" + (app.usesBackup() ? "参与投递" : "不参与投递")
                 + "\n投递策略：" + app.dispatchStrategy
                 + "\n规则模式：" + rules.mode
                 + "\n正文模式：" + rules.contentMode

@@ -8,6 +8,9 @@ import static org.junit.Assert.fail;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
+import android.database.DatabaseUtils;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteException;
 
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.work.OneTimeWorkRequest;
@@ -17,13 +20,23 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.net.SocketTimeoutException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.mail.Address;
 import javax.mail.AuthenticationFailedException;
+import javax.mail.MessagingException;
+import javax.mail.SendFailedException;
+import javax.mail.internet.InternetAddress;
 
 /** All deliveries use an injected sender, isolated preferences, and an in-memory queue. */
 public final class ForwardReliabilityAndroidTest {
@@ -234,12 +247,357 @@ public final class ForwardReliabilityAndroidTest {
         assertEquals(0, queue.count());
     }
 
+    @Test
+    public void partialRejectionPersistsOnlyOpaqueReceiptsAndRetriesOnlyOutstandingAddresses() {
+        configure(false, AppConfig.STRATEGY_PRIMARY_ONLY,
+                "one@example.invalid;two@example.invalid;ONE@example.invalid", "");
+        assertTrue(queue.enqueueTest());
+        process(1, (profile, row) -> {
+            assertEquals(Arrays.asList("one@example.invalid", "two@example.invalid"), profile.recipients());
+            throw partialFailure();
+        });
+        assertEquals(1, queue.count());
+        HistoryItem pending = queue.recentHistory(1).get(0);
+        assertEquals("RETRY_WAIT", pending.status);
+        assertTrue(pending.detail.contains("1/2"));
+        assertFalse(pending.detail.contains("@"));
+        assertFalse(pending.detail.contains("synthetic-private"));
+        assertEquals(1L, progressRows());
+        assertEquals(1L, DatabaseUtils.longForQuery(queue.getReadableDatabase(),
+                "SELECT COUNT(*) FROM smtp_progress WHERE accepted_at>0 AND "
+                        + "length(recipient_key)=64 AND recipient_key NOT GLOB '*[^0-9a-f]*'", null));
+        queue.forceReadyNow(System.currentTimeMillis());
+        process(1, (profile, row) -> {
+            assertEquals(Collections.singletonList("two@example.invalid"), profile.recipients());
+            assertTrue(row.smtpAcceptedAt > 0L);
+        });
+        assertEquals(0, queue.count());
+        assertEquals(0L, progressRows());
+        assertEquals("SUCCESS", queue.recentHistory(1).get(0).status);
+    }
+
+    @Test
+    public void failoverDoesNotResubmitRecipientsAlreadyAcceptedByPrimary() {
+        String group = "one@example.invalid,two@example.invalid";
+        configure(true, AppConfig.STRATEGY_FAILOVER, group, group);
+        assertTrue(queue.enqueueTest());
+        List<String> attempts = new ArrayList<>();
+        process(1, (profile, row) -> {
+            attempts.add(profile.recipientsText);
+            if ("primary.invalid".equals(profile.host)) throw partialFailure();
+        });
+        assertEquals(Arrays.asList(group, "two@example.invalid"), attempts);
+        assertEquals(0, queue.count());
+        assertTrue(queue.recentHistory(1).get(0).detail.contains("备用"));
+    }
+
+    @Test
+    public void failoverOverlapAloneDoesNotSilentlyDropAnUnacceptedAddress() {
+        configure(true, AppConfig.STRATEGY_FAILOVER,
+                "one@example.invalid,two@example.invalid", "one@example.invalid");
+        assertTrue(queue.enqueueTest());
+        process(1, (profile, row) -> {
+            assertEquals("primary.invalid", profile.host);
+            throw partialFailure();
+        });
+        assertEquals("RETRY_WAIT", queue.recentHistory(1).get(0).status);
+        assertEquals(1, queue.count());
+        queue.forceReadyNow(System.currentTimeMillis());
+        process(1, (profile, row) -> assertEquals("two@example.invalid", profile.recipientsText));
+        assertEquals(0, queue.count());
+    }
+
+    @Test
+    public void confirmedNewConfigurationRecomputesDeliveryFromRecipientsInsteadOfStaleChannelBit() {
+        configure(true, AppConfig.STRATEGY_ALL);
+        assertTrue(queue.enqueueTest());
+        process(1, (profile, row) -> {
+            if ("backup.invalid".equals(profile.host)) throw SmtpStageException.connect(timeout());
+        });
+        assertEquals(1, queue.count());
+        configure(true, AppConfig.STRATEGY_ALL,
+                "new@example.invalid,to@example.invalid", "to@example.invalid");
+        queue.forceReadyNow(System.currentTimeMillis());
+        List<String> calls = new ArrayList<>();
+        process(1, (profile, row) -> calls.add(profile.host + " " + profile.recipientsText));
+        assertEquals(Arrays.asList("primary.invalid new@example.invalid",
+                "backup.invalid to@example.invalid"), calls);
+        assertEquals(0, queue.count());
+    }
+
+    @Test
+    public void legacyMaskIsBoundBeforeTheFirstSettingsChange() {
+        configure(true, AppConfig.STRATEGY_ALL);
+        assertTrue(queue.enqueueTest());
+        SQLiteDatabase db = queue.getWritableDatabase();
+        db.execSQL("UPDATE pending_messages SET delivered_mask = 1, smtp_accepted_at = 42000");
+        DeliveryProgress.bindLegacy(db, context);
+        assertEquals(1L, progressRows());
+        configure(true, AppConfig.STRATEGY_ALL,
+                "new@example.invalid,to@example.invalid", "to@example.invalid");
+        DeliveryProgress.bindLegacy(db, context);
+        assertEquals(1L, progressRows());
+        List<String> attempts = new ArrayList<>();
+        process(1, (profile, row) -> attempts.add(profile.recipientsText));
+        assertEquals(Arrays.asList("new@example.invalid", "to@example.invalid"), attempts);
+        assertEquals(42_000L, queue.recentHistory(1).get(0).succeededAt);
+        assertEquals(0L, progressRows());
+    }
+
+    @Test
+    public void confirmedSubsetSurvivesLostReplyOnTheRemainingAddressAndCleanup() {
+        configure(false, AppConfig.STRATEGY_PRIMARY_ONLY,
+                "one@example.invalid,two@example.invalid", "");
+        assertEquals(QueueDatabase.EnqueueResult.INSERTED,
+                queue.enqueueSms("fixture", "synthetic", System.currentTimeMillis(), 0));
+        process(1, (profile, row) -> { throw partialFailure(); });
+        assertEquals(1L, progressRows());
+        queue.forceReadyNow(System.currentTimeMillis());
+        process(1, (profile, row) -> {
+            assertEquals("two@example.invalid", profile.recipientsText);
+            throw SmtpStageException.finalReplyLost(timeout());
+        });
+        assertEquals("UNKNOWN", queue.recentHistory(1).get(0).status);
+        assertEquals(2L, progressRows());
+        assertEquals(0, queue.forceReadyNow(System.currentTimeMillis()));
+        expireDeadline();
+        process(1, (profile, row) -> assertEquals("two@example.invalid", profile.recipientsText));
+        assertEquals(0, queue.count());
+        assertEquals(0L, progressRows());
+        HistoryItem success = queue.recentHistory(1).get(0);
+        assertEquals("SUCCESS", success.status);
+        assertTrue(success.detail.contains("重复"));
+    }
+
+    @Test
+    public void refreshedHeartbeatAndClearedQueueDoNotRetainAnEarlierPayloadsReceipts() {
+        configure(false, AppConfig.STRATEGY_PRIMARY_ONLY,
+                "one@example.invalid,two@example.invalid", "");
+        assertTrue(queue.enqueueStatus(QueueItem.KIND_HEARTBEAT, "synthetic", "first"));
+        process(1, (profile, row) -> { throw partialFailure(); });
+        assertEquals(1L, progressRows());
+        assertTrue(queue.enqueueStatus(QueueItem.KIND_HEARTBEAT, "synthetic", "second"));
+        assertEquals(0L, progressRows());
+        process(1, (profile, row) -> {
+            assertEquals(2, profile.recipients().size());
+            assertEquals("second", row.body);
+            throw partialFailure();
+        });
+        assertEquals(1L, progressRows());
+        queue.clear();
+        assertEquals(0L, progressRows());
+    }
+
+    @Test
+    public void finalReplyLossBlocksFailoverAndManualWakeupsUntilProtectedRetry() {
+        configure(true, AppConfig.STRATEGY_FAILOVER);
+        assertTrue(queue.enqueueTest());
+        long before = System.currentTimeMillis();
+        AtomicInteger calls = new AtomicInteger();
+        process(1, (profile, row) -> {
+            calls.incrementAndGet();
+            assertEquals("primary.invalid", profile.host);
+            throw SmtpStageException.send(timeout());
+        });
+        assertEquals(1, calls.get());
+        HistoryItem unknown = queue.recentHistory(1).get(0);
+        assertEquals("UNKNOWN", unknown.status);
+        assertTrue(unknown.detail.contains("重复"));
+        assertFalse(unknown.detail.contains("synthetic-private"));
+        assertTrue(queue.earliestRunnableAt() >= before + 5L * MINUTE);
+        assertEquals(0, queue.forceReadyNow(System.currentTimeMillis()));
+        assertFalse(queue.forceReadyNow(unknown.id, System.currentTimeMillis()));
+        assertEquals(0, process(1, (profile, row) -> fail("Early resubmission")).processed);
+        expireDeadline();
+        process(1, (profile, row) -> calls.incrementAndGet());
+        assertEquals(2, calls.get());
+        assertEquals(0, queue.count());
+        assertTrue(queue.recentHistory(1).get(0).detail.contains("重复"));
+    }
+
+    @Test
+    public void connectionFailureCanSwitchImmediatelyButExplicitDualDeliveryKeepsBothRoutes() {
+        configure(true, AppConfig.STRATEGY_FAILOVER);
+        assertTrue(queue.enqueueTest());
+        List<String> routes = new ArrayList<>();
+        process(1, (profile, row) -> {
+            routes.add(profile.host);
+            if (routes.size() == 1) throw SmtpStageException.connect(timeout());
+        });
+        assertEquals(Arrays.asList("primary.invalid", "backup.invalid"), routes);
+        assertEquals(0, queue.count());
+        configure(true, AppConfig.STRATEGY_ALL);
+        assertTrue(queue.enqueueTest());
+        routes.clear();
+        process(1, (profile, row) -> {
+            routes.add(profile.host);
+            if (routes.size() == 1) throw SmtpStageException.finalReplyLost(timeout());
+        });
+        assertEquals(Arrays.asList("primary.invalid", "backup.invalid"), routes);
+        assertEquals("UNKNOWN", queue.recentHistory(1).get(0).status);
+        expireDeadline();
+        process(1, (profile, row) -> assertEquals("primary.invalid", profile.host));
+        assertEquals(0, queue.count());
+    }
+
+    @Test
+    public void failureSavingChannelMaskCannotUndoEarlierPerRecipientReceipt() {
+        configure(true, AppConfig.STRATEGY_FAILOVER);
+        assertTrue(queue.enqueueTest());
+        SQLiteDatabase db = queue.getWritableDatabase();
+        db.execSQL("CREATE TRIGGER fail_mask BEFORE UPDATE OF delivered_mask ON pending_messages "
+                + "WHEN NEW.delivered_mask > 0 BEGIN SELECT RAISE(ABORT, 'synthetic'); END");
+        AtomicInteger accepted = new AtomicInteger();
+        try {
+            process(1, (profile, row) -> accepted.incrementAndGet());
+            fail("Expected injected failure");
+        } catch (SQLiteException expected) {
+            assertEquals(1L, progressRows());
+        }
+        db.execSQL("DROP TRIGGER fail_mask");
+        expireDeadline();
+        process(1, (profile, row) -> accepted.incrementAndGet());
+        assertEquals(1, accepted.get());
+        assertEquals(0, queue.count());
+        assertEquals("SUCCESS", queue.recentHistory(1).get(0).status);
+    }
+
+    @Test
+    public void interruptionSavingFirstReceiptRecoversAsUnknownWithoutSendingAgain() {
+        configure(true, AppConfig.STRATEGY_FAILOVER);
+        assertTrue(queue.enqueueTest());
+        SQLiteDatabase db = queue.getWritableDatabase();
+        db.execSQL("CREATE TRIGGER fail_receipt BEFORE INSERT ON smtp_progress "
+                + "WHEN NEW.accepted_at > 0 BEGIN SELECT RAISE(ABORT, 'synthetic'); END");
+        AtomicInteger calls = new AtomicInteger();
+        try {
+            process(1, (profile, row) -> calls.incrementAndGet());
+            fail("Expected injected receipt failure");
+        } catch (SQLiteException expected) {
+            assertEquals(1L, progressRows());
+        }
+        db.execSQL("DROP TRIGGER fail_receipt");
+        expireDeadline();
+        process(1, (profile, row) -> fail("Unresolved submission must be protected"));
+        assertEquals(1, calls.get());
+        assertEquals("UNKNOWN", queue.recentHistory(1).get(0).status);
+        assertEquals(0, queue.forceReadyNow(System.currentTimeMillis()));
+        expireDeadline();
+        process(1, (profile, row) -> calls.incrementAndGet());
+        assertEquals(2, calls.get());
+        assertEquals(0L, progressRows());
+        assertEquals(0, queue.count());
+    }
+
+    @Test
+    public void stoppedWorkerCannotStartBackupButRetainsConfirmedPrimary() {
+        configure(true, AppConfig.STRATEGY_ALL);
+        assertTrue(queue.enqueueTest());
+        AtomicBoolean stopped = new AtomicBoolean(true);
+        assertEquals(0, ForwardProcessor.processReady(context, queue, 1, true,
+                (profile, row) -> fail("Stopped before claim"), stopped::get).processed);
+        stopped.set(false);
+        ForwardProcessor.processReady(context, queue, 1, true, (profile, row) -> {
+            assertEquals("primary.invalid", profile.host);
+            stopped.set(true);
+        }, stopped::get);
+        assertEquals(1, queue.count());
+        assertEquals(1L, progressRows());
+        process(1, (profile, row) -> assertEquals("backup.invalid", profile.host));
+        assertEquals(0, queue.count());
+    }
+
+    @Test
+    public void staleLeaseCannotRecordAReceiptOrClearTheReplacementClaim() {
+        configure(false, AppConfig.STRATEGY_PRIMARY_ONLY);
+        assertTrue(queue.enqueueTest());
+        QueueItem original = queue.claimReady(System.currentTimeMillis(), 1).get(0);
+        DeliveryProgress old = new DeliveryProgress(queue, original, AppConfig.load(context));
+        old.submitting(DeliveryProgress.PRIMARY);
+        expireDeadline();
+        QueueItem replacement = queue.claimReady(System.currentTimeMillis(), 1).get(0);
+        List<String> recipients = Collections.singletonList("to@example.invalid");
+        try {
+            old.accepted(DeliveryProgress.PRIMARY, recipients, recipients);
+            fail("Stale receipt must not be persisted");
+        } catch (IllegalStateException expected) {
+            queue.requireLease(replacement);
+        }
+        assertTrue(new DeliveryProgress(queue, replacement, AppConfig.load(context)).interrupted());
+    }
+
+    @Test
+    public void invalidConfigurationReportsPendingButPausedWithoutClaiming() {
+        configure(false, AppConfig.STRATEGY_PRIMARY_ONLY, "", "");
+        assertTrue(queue.enqueueTest());
+        ForwardProcessor.ProcessResult paused = process(1, (profile, row) -> fail("Invalid profile"));
+        assertTrue(paused.paused);
+        assertTrue(paused.hasPending);
+        assertFalse(paused.hasReady);
+        assertEquals("QUEUED", queue.recentHistory(1).get(0).status);
+    }
+
+    @Test
+    public void decodedSmsThroughQueueToRecipientReceiptsIgnoresLateAndEarlyReplays() {
+        configure(false, AppConfig.STRATEGY_PRIMARY_ONLY);
+        RuleConfig.save(context, new RuleConfig(RuleConfig.MODE_ALL, "", "", "", "", "",
+                false, -1, false, 0, 0, 127, RuleConfig.CONTENT_METADATA));
+        long timestamp = System.currentTimeMillis();
+        List<String> calls = new ArrayList<>();
+        ForwardProcessor.Sender sender = (profile, row) -> {
+            assertFalse(row.body.contains("fixture-"));
+            calls.add(row.id);
+        };
+        for (String original : Arrays.asList("fixture-a", "fixture-a", "fixture-b")) {
+            SmsReceiver.receive(context, timestamp, android.os.SystemClock.elapsedRealtime(),
+                    () -> new SmsReception.Incoming("fixture", original, timestamp, 0), () -> queue);
+        }
+        assertEquals(2, queue.count());
+        process(1, sender);
+        process(1, sender);
+        RuleConfig.save(context, new RuleConfig(RuleConfig.MODE_ALL, "", "", "", "", "",
+                false, -1, false, 0, 0, 127, RuleConfig.CONTENT_FULL));
+        SmsReceiver.receive(context, timestamp + 1_000L, android.os.SystemClock.elapsedRealtime(),
+                () -> new SmsReception.Incoming("fixture", "fixture-a", timestamp, -1), () -> queue);
+        process(1, sender);
+        assertEquals(2, calls.size());
+        assertEquals(2, new HashSet<>(calls).size());
+        assertEquals(0, queue.count());
+        assertEquals(2, queue.historyPage(2, 10, 0).size());
+        assertEquals(2, queue.successfulDeliveryCount(0L, Long.MAX_VALUE, QueueItem.KIND_SMS));
+        assertEquals(0L, progressRows());
+    }
+
+    private void expireDeadline() {
+        queue.getWritableDatabase().execSQL(
+                "UPDATE pending_messages SET lease_until = 0, next_attempt_at = 0");
+    }
+
+    private long progressRows() {
+        return DatabaseUtils.longForQuery(queue.getReadableDatabase(),
+                "SELECT COUNT(*) FROM smtp_progress", null);
+    }
+
+    private static SendFailedException partialFailure() throws MessagingException {
+        return new SendFailedException("synthetic-private", null,
+                new Address[]{new InternetAddress("one@example.invalid")}, null,
+                new Address[]{new InternetAddress("two@example.invalid")});
+    }
+
+    private static MessagingException timeout() {
+        return new MessagingException("synthetic-private", new SocketTimeoutException());
+    }
+
     private void configure(boolean backup, String strategy) {
+        configure(backup, strategy, "to@example.invalid", "to@example.invalid");
+    }
+
+    private void configure(boolean backup, String strategy, String primaryRecipients, String backupRecipients) {
         AppConfig.save(context,
                 "primary.invalid", 465, AppConfig.SECURITY_SSL_TLS, "synthetic",
-                UUID.randomUUID().toString(), "from@example.invalid", "to@example.invalid",
+                UUID.randomUUID().toString(), "from@example.invalid", primaryRecipients,
                 backup, "backup.invalid", 465, AppConfig.SECURITY_SSL_TLS, "synthetic",
-                UUID.randomUUID().toString(), "from@example.invalid", "to@example.invalid",
+                UUID.randomUUID().toString(), "from@example.invalid", backupRecipients,
                 strategy, "", true, true, true);
     }
 

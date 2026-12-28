@@ -124,6 +124,8 @@ public final class MainActivity extends Activity {
     private boolean visualTestMode;
     private boolean visualTestSmtpFailure;
     private boolean firstResume = true;
+    private boolean queueReady;
+    private boolean resumed;
     private boolean awaitingInstallPermission;
     private boolean awaitingVendorSettingsReturn;
     private boolean awaitingNotificationAccess;
@@ -185,6 +187,36 @@ public final class MainActivity extends Activity {
         // The decor view is attached by setContentView. Calling the API 30+
         // insets controller before that point crashes on some platform builds.
         applyImmersiveCanvas();
+        // Opening an old database may need many Keystore operations. Keep that work off
+        // the UI thread and do not allow edits until the old recipient receipts are bound.
+        navigation.setVisibility(View.GONE);
+        page.addView(text("正在读取本机队列…", 14f, COLOR_MUTED, false));
+        historyReader.execute(() -> {
+            try {
+                QueueDatabase.get(this).getReadableDatabase();
+            } catch (RuntimeException unavailable) {
+                runOnUiThread(this::showQueueUnavailable);
+                return;
+            }
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                queueReady = true;
+                if (resumed) refreshWhenReady();
+            });
+        });
+    }
+
+    private void showQueueUnavailable() {
+        if (isDestroyed() || isFinishing()) return;
+        page.removeAllViews();
+        page.addView(text("暂时无法读取本机队列", 20f, COLOR_INK, true));
+        addNotice("邮箱配置未更改。请先解锁手机并检查可用存储空间，再重新读取。", page);
+        Button retry = secondaryButton("重新读取");
+        retry.setOnClickListener(view -> recreate());
+        page.addView(retry, matchWrap());
+    }
+
+    private void showInitialPage() {
         int initialPage = PAGE_GUARDIAN;
         if (visualTestMode) {
             int requestedPage = getIntent().getIntExtra("visual_test_destination", PAGE_GUARDIAN);
@@ -236,6 +268,18 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        if (queueReady) refreshWhenReady();
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
+    private void refreshWhenReady() {
+        if (firstResume) showInitialPage();
         ForwardScheduler.reconcile(this);
         // A revoked device-level grant is an explicit user privacy decision. Process it before
         // ordinary TTL settlement so even an already-expired request records the accurate
@@ -314,8 +358,7 @@ public final class MainActivity extends Activity {
         boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
         int returnPage = enableAfterPermission ? PAGE_GUARDIAN : currentPage;
         if (granted && enableAfterPermission) {
-            AppConfig.setEnabled(this, true);
-            AppConfig.setStatus(this, "自动转发已启用，等待新短信");
+            enableForwarding();
         } else if (!granted) {
             showGlassDialog(
                     "短信权限尚未允许",
@@ -341,6 +384,17 @@ public final class MainActivity extends Activity {
             return;
         }
         Uri uri = data.getData();
+        if (requestCode == REQUEST_IMPORT_CONFIG) {
+            showGlassDialog("导入配置并暂停转发？",
+                    "导入会替换现有配置并清除授权码。原有待发消息仍会保留，重新启用后将按导入的收件地址和策略发送。"
+                            + "请先确认这些邮箱可以接收之前的短信。已经提交的邮件无法撤回。",
+                    "确认导入", () -> transferConfiguration(requestCode, uri), "取消");
+            return;
+        }
+        transferConfiguration(requestCode, uri);
+    }
+
+    private void transferConfiguration(int requestCode, Uri uri) {
         executor.execute(() -> {
             try {
                 if (requestCode == REQUEST_EXPORT_CONFIG) {
@@ -355,8 +409,8 @@ public final class MainActivity extends Activity {
                     });
                 }
             } catch (Exception error) {
-                String message = ForwardProcessor.safeMessage(error);
-                runOnUiThread(() -> showToast("配置文件处理失败：" + message));
+                // JSON and provider exceptions can echo the source file, addresses or a URI.
+                runOnUiThread(() -> showToast("配置文件处理失败，请解锁手机并检查文件格式、读写权限和可用空间"));
             }
         });
     }
@@ -710,13 +764,7 @@ public final class MainActivity extends Activity {
             showPage(PAGE_GUARDIAN);
         });
         toolRow.addView(heartbeatAction, weightedWrap());
-        View retry = toolCell(MaterialCommunityIcons.mdi_refresh, "重试队列", () -> {
-            int released = ForwardScheduler.retryAllNow(this);
-            showToast(released == 0
-                    ? "当前没有可立即释放的等待项"
-                    : "已将 " + released + " 条消息设为立即重试");
-            showPage(PAGE_GUARDIAN);
-        });
+        View retry = toolCell(MaterialCommunityIcons.mdi_refresh, "重试队列", this::retryPending);
         toolRow.addView(retry, weightedWrap());
         tools.addView(toolRow, matchWrap());
         page.addView(tools, cardParams());
@@ -729,9 +777,10 @@ public final class MainActivity extends Activity {
         queue.setBackground(glassSurface(24));
         applyGlassDepth(queue, 7f, false);
         page.addView(queue, cardParams());
+        addQueueNotice(config, health.pendingCount, QueueDatabase.get(this).shouldWarnCapacity());
 
         TextView networkTip = text(
-                health.networkLabel + " · 网络恢复后待发消息会自动补发",
+                health.networkLabel + " · 联网后按转发设置和重试时间补发",
                 13f,
                 health.connected ? COLOR_MUTED : COLOR_CINNABAR,
                 false);
@@ -746,6 +795,12 @@ public final class MainActivity extends Activity {
         AppConfig config = AppConfig.load(this);
         DeviceHealth health = DeviceHealth.inspect(this);
         addEmailHeader();
+        String cooldown = DeliveryNotice.authentication(health.primaryRetryAt, health.backupRetryAt);
+        if (!cooldown.isEmpty()) addNotice(cooldown, page);
+        if (config.primaryPasswordUnreadable) addNotice("主通道授权码无法解密，请重新填写。", page);
+        if (config.backupPasswordUnreadable) {
+            addNotice("备用通道授权码无法解密，使用备用通道前请重新填写。", page);
+        }
 
         LinearLayout channelTabs = new LinearLayout(this);
         channelTabs.setPadding(dp(4), dp(4), dp(4), dp(4));
@@ -867,11 +922,7 @@ public final class MainActivity extends Activity {
         connectionState.addView(state, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button testPrimary = secondaryButton("测试主通道");
         testPrimary.setMinHeight(dp(MIN_TOUCH_DP));
-        testPrimary.setOnClickListener(view -> {
-            if (saveEmailConfiguration()) {
-                testConfiguredProfile(backupContent.getVisibility() == View.VISIBLE);
-            }
-        });
+        testPrimary.setOnClickListener(view -> saveEmailConfiguration(true));
         connectionState.addView(testPrimary, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(MIN_TOUCH_DP)));
         page.addView(connectionState, compactCardParams());
@@ -885,21 +936,25 @@ public final class MainActivity extends Activity {
         ImageView fallbackIcon = new ImageView(this);
         fallbackIcon.setImageDrawable(icon(MaterialCommunityIcons.mdi_backup_restore, COLOR_JADE, 22));
         fallback.addView(fallbackIcon, new LinearLayout.LayoutParams(dp(28), dp(28)));
-        TextView fallbackText = text("失败时切换备用通道", 13.5f, COLOR_INK, false);
+        TextView fallbackText = text("启用备用通道", 13.5f, COLOR_INK, false);
         fallbackText.setPadding(dp(8), 0, 0, 0);
         fallback.addView(fallbackText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         backupEnabled = new Switch(this);
         backupEnabled.setMinHeight(dp(MIN_TOUCH_DP));
         backupEnabled.setMinWidth(dp(MIN_TOUCH_DP));
         backupEnabled.setChecked(visualTestMode || config.backupEnabled);
-        backupEnabled.setContentDescription("失败时切换备用通道");
+        backupEnabled.setContentDescription("启用备用通道");
         fallback.addView(backupEnabled, new LinearLayout.LayoutParams(dp(60), dp(MIN_TOUCH_DP)));
         page.addView(fallback, compactCardParams());
 
-        dispatchStrategy = createSpinner(new String[]{"主通道成功即止，失败切备用", "仅使用主通道", "主备通道都发送"});
+        LinearLayout strategy = card();
+        strategy.addView(fieldLabel("投递策略"));
+        dispatchStrategy = spinner(strategy, new String[]{"主通道失败时切换备用", "仅使用主通道", "主备通道都发送"});
+        dispatchStrategy.setContentDescription("投递策略");
         dispatchStrategy.setSelection(strategyIndex(config.dispatchStrategy));
-        dispatchStrategy.setVisibility(View.GONE);
-        page.addView(dispatchStrategy, new LinearLayout.LayoutParams(1, 1));
+        strategy.addView(text("双通道都发送时，相同的收件邮箱也会收到两次投递。", 12f, COLOR_MUTED, false));
+        strategy.setVisibility(backupEnabled.isChecked() ? View.VISIBLE : View.GONE);
+        page.addView(strategy, compactCardParams());
         backupFields = backupContent;
 
         primaryTab.setClickable(true);
@@ -922,7 +977,6 @@ public final class MainActivity extends Activity {
         });
         backupTab.setOnClickListener(view -> {
             testPrimary.setText("测试备用通道");
-            if (!backupEnabled.isChecked()) backupEnabled.setChecked(true);
             backupTab.setTextColor(COLOR_JADE_DARK);
             backupTab.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             backupTab.setBackground(glassSelection());
@@ -936,9 +990,9 @@ public final class MainActivity extends Activity {
         MotionEffects.bindPress(primaryTab);
         MotionEffects.bindPress(backupTab);
         backupEnabled.setOnCheckedChangeListener((button, checked) -> {
-            dispatchStrategy.setSelection(checked ? 0 : 1);
-            if (!checked && backupContent.getVisibility() == View.VISIBLE) {
-                primaryTab.performClick();
+            strategy.setVisibility(checked ? View.VISIBLE : View.GONE);
+            if (checked && dispatchStrategy.getSelectedItemPosition() == 1) {
+                dispatchStrategy.setSelection(0);
             }
         });
 
@@ -951,7 +1005,7 @@ public final class MainActivity extends Activity {
         page.addView(privacy, compactCardParams());
 
         Button save = actionButton("保存邮箱配置", COLOR_JADE);
-        save.setOnClickListener(view -> saveEmailConfiguration());
+        save.setOnClickListener(view -> saveEmailConfiguration(false));
         page.addView(save, matchWrap());
     }
 
@@ -1017,6 +1071,8 @@ public final class MainActivity extends Activity {
         modeCard.addView(fieldLabel("隐私模式"));
         contentMode = spinner(modeCard, new String[]{"完整正文", "仅提取验证码", "隐藏连续数字", "只发元数据"});
         contentMode.setSelection(contentModeIndex(rules.contentMode));
+        modeCard.addView(text("验证码无法唯一识别时，“仅验证码”会跳过该短信，"
+                + "“仅提取验证码”只发送未识别提示。", 12f, COLOR_MUTED, false));
         modeCard.addView(fieldLabel("SIM 范围"));
         simRule = segmentedSpinner(modeCard,
                 new String[]{"全部 SIM", "SIM 1", "SIM 2"},
@@ -1064,7 +1120,7 @@ public final class MainActivity extends Activity {
         scheduleEnabled.setChecked(rules.scheduleEnabled);
         scheduleToggle.addView(scheduleEnabled, new LinearLayout.LayoutParams(dp(60), dp(MIN_TOUCH_DP)));
         scheduleCard.addView(scheduleToggle, matchWrap());
-        scheduleCard.addView(fieldLabel("时间范围"));
+        scheduleCard.addView(fieldLabel("时间范围（按本机收到广播的时刻判断）"));
         LinearLayout timeRow = new LinearLayout(this);
         timeRow.setGravity(Gravity.CENTER_VERTICAL);
         timeRow.setBackground(insetSurface(18));
@@ -1118,10 +1174,12 @@ public final class MainActivity extends Activity {
         historyReader.execute(() -> {
             try {
                 HistoryPage result = new HistoryPage(QueueDatabase.get(this), filter, offset);
+                String warning = DeliveryNotice.summary(this, AppConfig.load(this),
+                        result.pending, result.nearCapacity);
                 runOnUiThread(() -> {
                     if (target != page || isDestroyed() || isFinishing()) return;
                     target.removeView(loading);
-                    renderHistory(result);
+                    renderHistory(result, warning);
                 });
             } catch (RuntimeException error) {
                 runOnUiThread(() -> {
@@ -1135,7 +1193,7 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void renderHistory(HistoryPage result) {
+    private void renderHistory(HistoryPage result, String warning) {
         List<HistoryItem> history = result.items;
         if (visualTestMode && history.isEmpty() && historyOffset == 0) {
             for (HistoryItem item : visualHistoryItems()) {
@@ -1149,13 +1207,13 @@ public final class MainActivity extends Activity {
         LinearLayout filters = new LinearLayout(this);
         filters.setPadding(dp(4), dp(4), dp(4), dp(4));
         filters.setBackground(roundStroke(Color.argb(232, 247, 250, 249), Color.WHITE, 23));
-        String[] filterLabels = {"全部", "待发", "成功", "已过滤"};
+        String[] filterLabels = {"全部", "待发", "成功", "已过滤", "其他"};
         for (int i = 0; i < filterLabels.length; i++) {
             int filterIndex = i;
             boolean selected = historyFilter == i;
             TextView filter = text(filterLabels[i], 13f, selected ? Color.WHITE : COLOR_INK, selected);
             filter.setGravity(Gravity.CENTER);
-            filter.setPadding(dp(7), dp(9), dp(7), dp(9));
+            filter.setPadding(dp(2), dp(9), dp(2), dp(9));
             filter.setBackground(selected
                     ? roundStroke(COLOR_JADE, Color.argb(150, 255, 255, 255), 19)
                     : roundRect(Color.TRANSPARENT, 19));
@@ -1171,6 +1229,10 @@ public final class MainActivity extends Activity {
             filters.addView(filter, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         page.addView(filters, cardParams());
+        if (historyFilter == 4) {
+            addNotice("这里显示未入队、用户取消和发送结果不明的记录。结果不明的消息仍在待发队列中。", page);
+        }
+        if (!warning.isEmpty()) addNotice(warning, page);
 
         if (history.isEmpty()) {
             LinearLayout empty = card();
@@ -1222,14 +1284,8 @@ public final class MainActivity extends Activity {
             page.addView(pages, matchWrap());
         }
         addReceptionHelp();
-        TextView retry = singleActionRow("立即重试全部待发消息", MaterialIcons.md_refresh);
-        retry.setOnClickListener(view -> {
-            int released = ForwardScheduler.retryAllNow(this);
-            showToast(released == 0
-                    ? "当前没有可释放的等待项，正在发送的消息不会重复处理"
-                    : "已将 " + released + " 条消息设为立即重试");
-            showPage(PAGE_HISTORY);
-        });
+        TextView retry = singleActionRow("重试可补发的消息", MaterialIcons.md_refresh);
+        retry.setOnClickListener(view -> retryPending());
         LinearLayout.LayoutParams retryParams = matchWrap();
         retryParams.setMargins(0, dp(3), 0, dp(8));
         page.addView(retry, retryParams);
@@ -1240,7 +1296,7 @@ public final class MainActivity extends Activity {
         clear.setCompoundDrawablePadding(dp(7));
         clear.setOnClickListener(view -> showGlassDialog(
                 "清空历史记录？",
-                "不会删除仍在待发队列中的消息；将同时清除已发送短信尚未完成的临时已读联动数据。历史删除后无法恢复。",
+                "待发消息仍会按设置发送，但这些消息的历史明细不会恢复。将同时清除成功统计和未完成的临时已读联动数据。",
                 "确认清空", () -> {
                     QueueDatabase.get(this).clearHistory();
                     historyOffset = 0;
@@ -1267,7 +1323,7 @@ public final class MainActivity extends Activity {
                         ? "SMTP 已验证 · 备用通道已启用"
                         : !health.smtpValid
                         ? "等待完成配置"
-                        : "SMTP " + health.smtpLabel + (config.backupEnabled ? " · 备用通道已启用" : ""),
+                        : "SMTP " + health.smtpLabel + (config.usesBackup() ? " · 备用通道已启用" : " · 仅主通道"),
                 MaterialCommunityIcons.mdi_email_outline,
                 () -> showPage(PAGE_EMAIL)));
         forwarding.addView(hairlineDivider());
@@ -1835,10 +1891,12 @@ public final class MainActivity extends Activity {
         }
         page.addView(live, cardParams());
 
+        String reception = SmsReceiver.failureSummary(this);
+        if (!reception.isEmpty()) addNotice(reception, page);
         if (sms.checkReception()) {
             addNotice("超过 5 分钟未收到广播。若系统「信息」已有新短信，请核对接收权限、后台启动和系统短信保护。雁笺无法判断系统是否拦截了某条短信。", page);
         } else if (smsReceived && !smsForwarded) {
-            addNotice("已收到广播，尚未确认投递。请在「记录」中查看过滤原因或重试状态。", page);
+            addNotice("已收到广播，尚未确认投递。请在「记录」中查看接收异常、过滤原因和待发状态。", page);
         }
         Button refresh = actionButton(smsForwarded ? "返回旅行守护"
                 : sms.trialActive() ? "刷新试投结果" : "开始本轮试投", COLOR_JADE);
@@ -1870,7 +1928,9 @@ public final class MainActivity extends Activity {
             TextView guide = text("先看系统「信息」，再查雁笺「记录」。\n\n"
                     + "系统有短信，雁笺没有记录\n"
                     + "检查短信权限、自动转发和后台启动。华为 HarmonyOS 4.x 及以下可在自带「信息」→ 右上角 ⋮ → 设置 → 验证码安全保护查看。系统可能未向应用发送广播。关闭保护会影响其他获准接收短信的应用。\n\n"
-                    + "已过滤\n当前模式为「" + mode + "」。请查看该条记录的原因，核对 SIM、时段和关键词。\n\n"
+                    + "没有历史明细也可能是接收异常或手动清空了记录。未能保存的短信无法从系统收件箱补读。\n\n"
+                    + "已过滤\n当前模式为「" + mode + "」。请核对 SIM、本机收到广播的时间和关键词。\n\n"
+                    + "其他\n队列已满的短信无法补发。清空待发后会停止重试。发送结果不明时请先核对邮箱，保护期后的重试可能造成重复。\n\n"
                     + "待发或已接受\n点按记录查看时间。SMTP 接受后仍需核对收件箱和垃圾邮件。雁笺不能补读未收到的历史短信。",
                     14f, COLOR_MUTED, false);
             showGlassDialog("短信转发排查", guide, "查看记录", () -> {
@@ -1912,6 +1972,7 @@ public final class MainActivity extends Activity {
         status.addView(statDivider());
         status.addView(statColumn("SMTP", visualTestMode ? "已验证" : health.smtpLabel));
         page.addView(status, cardParams());
+        addQueueNotice(AppConfig.load(this), health.pendingCount, QueueDatabase.get(this).shouldWarnCapacity());
 
         Button diagnostics = secondaryButton("查看完整诊断");
         diagnostics.setCompoundDrawablesWithIntrinsicBounds(
@@ -2017,10 +2078,37 @@ public final class MainActivity extends Activity {
             requestSmsPermission(true);
             return;
         }
-        AppConfig.setEnabled(this, true);
-        AppConfig.setStatus(this, "自动转发已启用，等待新短信");
+        enableForwarding();
         ForwardScheduler.reconcile(this);
         showPage(PAGE_GUARDIAN);
+    }
+
+    private void enableForwarding() {
+        AppConfig.setEnabled(this, true);
+        AppConfig.setStatus(this, "自动转发已启用");
+        ForwardScheduler.retryAllNow(this);
+    }
+
+    private void addQueueNotice(AppConfig config, int pending, boolean nearCapacity) {
+        String warning = DeliveryNotice.summary(this, config, pending, nearCapacity);
+        if (!warning.isEmpty()) addNotice(warning, page);
+    }
+
+    private void retryPending() {
+        if (visualTestMode) {
+            showToast("视觉测试状态不会修改待发队列");
+            return;
+        }
+        AppConfig config = AppConfig.load(this);
+        String error = config.validateForForwarding();
+        if (!config.enabled || error != null) {
+            showToast(!config.enabled ? "请先启用自动转发" : error);
+        } else {
+            int released = ForwardScheduler.retryAllNow(this);
+            showToast(released == 0 ? "当前没有可立即重试的等待项"
+                    : "已请求重试 " + released + " 条，认证冷却和结果不明保护仍然有效");
+        }
+        showPage(currentPage);
     }
 
     private void toggleTravelGuard() {
@@ -2047,71 +2135,102 @@ public final class MainActivity extends Activity {
         showPage(PAGE_GUARDIAN);
     }
 
-    private boolean saveEmailConfiguration() {
-        SmtpProfile primary = profileFromFields(
-                "主通道", primaryHost, primaryPort, primarySecurity,
-                primaryUsername, primaryPassword, primaryFrom, primaryRecipients);
-        if (primary == null) {
-            return false;
-        }
-        String error = primary.validate();
-        if (error != null) {
-            showToast(error);
-            return false;
-        }
-        SmtpProfile backup = profileFromFields(
-                "备用通道", backupHost, backupPort, backupSecurity,
-                backupUsername, backupPassword, backupFrom, backupRecipients);
-        if (backupEnabled.isChecked()) {
-            if (backup == null) {
-                return false;
-            }
-            error = backup.validate();
-            if (error != null) {
-                showToast(error);
-                return false;
-            }
+    private void saveEmailConfiguration(boolean testAfterSave) {
+        if (visualTestMode) {
+            showToast("视觉测试状态不会保存邮箱或发送邮件");
+            return;
         }
         if (!privacyConsent.isChecked()) {
             showToast("请先确认短信隐私转发风险");
-            return false;
+            return;
         }
-        if (backup == null) {
-            backup = new SmtpProfile("备用通道", "", 465, AppConfig.SECURITY_SSL_TLS, "", "", "", "");
-        }
+        boolean testBackup = testAfterSave && backupFields.getVisibility() == View.VISIBLE;
+        String strategy = strategyValue(dispatchStrategy.getSelectedItemPosition());
+        boolean backupRequired = testBackup || AppConfig.usesBackup(backupEnabled.isChecked(), strategy);
+        SmtpProfile primary = profileFromFields(
+                "主通道", primaryHost, primaryPort, primarySecurity,
+                primaryUsername, primaryPassword, primaryFrom, primaryRecipients, true);
+        if (primary == null) return;
+        SmtpProfile backup = profileFromFields(
+                "备用通道", backupHost, backupPort, backupSecurity,
+                backupUsername, backupPassword, backupFrom, backupRecipients, backupRequired);
+        if (backup == null && backupRequired) return;
         AppConfig old = AppConfig.load(this);
-        AppConfig.save(
-                this,
-                primary.host, primary.port, primary.security, primary.username, primary.password,
-                primary.fromAddress, primary.recipientsText,
-                backupEnabled.isChecked(),
-                backup.host, backup.port, backup.security, backup.username, backup.password,
-                backup.fromAddress, backup.recipientsText,
-                strategyValue(dispatchStrategy.getSelectedItemPosition()),
-                old.senderAllowlist, old.skipOtp, true, old.enabled);
-        AppConfig saved = AppConfig.load(this);
-        boolean primaryChanged = !saved.primaryProfile().sameLogin(old.primaryProfile());
-        boolean backupChanged = !saved.backupProfile().sameLogin(old.backupProfile());
-        if (primaryChanged) ForwardScheduler.resetAuthenticationBackoff(this, false);
-        if (backupChanged) ForwardScheduler.resetAuthenticationBackoff(this, true);
-        if (!saved.primaryProfile().sameDelivery(old.primaryProfile())
-                || saved.backupEnabled != old.backupEnabled
-                || (saved.backupEnabled && !saved.backupProfile().sameDelivery(old.backupProfile()))
-                || !saved.dispatchStrategy.equals(old.dispatchStrategy)) {
+        // A malformed, inactive port must neither block primary delivery nor erase a backup.
+        AppConfig draft = old.withMail(primary, backupEnabled.isChecked(),
+                backup == null ? old.backupProfile() : backup, strategy);
+        String error = draft.validateForForwarding();
+        if (error == null && testBackup) error = draft.backupProfile().validate();
+        if (error != null) {
+            showToast(error);
+            return;
+        }
+        Runnable save = () -> {
+            try {
+                draft.persist(this);
+            } catch (RuntimeException failure) {
+                showToast("无法安全保存邮箱配置，请解锁手机并检查可用空间后重试");
+                return;
+            }
+            applyDeliveryChanges(old, draft);
+            if (testAfterSave) {
+                testConfiguredProfile(testBackup);
+            } else {
+                showToast(backup == null ? "邮箱配置已保存，备用端口无效，已保留原备用配置" : "邮箱配置已保存");
+                showPage(PAGE_EMAIL);
+            }
+        };
+        int pending = 0;
+        if (draft.deliveryChangedFrom(old)) {
+            try {
+                QueueDatabase queue = QueueDatabase.get(this);
+                // Upgrade before replacing old recipient addresses. A read-only fallback
+                // cannot ensure that a legacy channel receipt was assigned to the old target.
+                queue.getWritableDatabase();
+                pending = queue.count();
+            } catch (RuntimeException unavailable) {
+                showGlassDialog("未保存邮箱配置", "暂时无法核对旧待发记录。请解锁手机并检查可用空间后重试。",
+                        "知道了", null, null);
+                return;
+            }
+        }
+        if (pending > 0) {
+            showGlassDialog("待发消息将按新配置投递",
+                    "当前有 " + pending + " 条待发消息。保存后，尚未完成的投递会使用新的收发地址和策略，"
+                            + "新收件人可能收到之前的短信。已经提交的邮件无法撤回。"
+                            + (draft.enabled ? "可重试的消息会立即重新排队。" : "重新启用自动转发后将继续发送。")
+                            + "取消将保留原配置。",
+                    testAfterSave ? "保存并测试" : "确认保存", save, "取消");
+        } else {
+            save.run();
+        }
+    }
+
+    private void applyDeliveryChanges(AppConfig old, AppConfig saved) {
+        // Only a changed login can lift that channel's guard. Address and strategy corrections
+        // wake eligible waiting rows without bypassing authentication or an unknown outcome.
+        if (!saved.primaryProfile().sameLogin(old.primaryProfile())) {
+            ForwardScheduler.resetAuthenticationBackoff(this, false);
+        }
+        if (!saved.backupProfile().sameLogin(old.backupProfile())) {
+            ForwardScheduler.resetAuthenticationBackoff(this, true);
+        }
+        if (saved.deliveryChangedFrom(old)) {
             AppConfig.resetSmtpVerification(this);
             AppConfig.resetSmsProof(this);
         }
-        if (saved.enabled && (primaryChanged || (saved.backupEnabled && backupChanged))) {
-            ForwardScheduler.retryAllNow(this);
-        }
+        if (saved.shouldRetryAfter(old)) ForwardScheduler.retryAllNow(this);
         ForwardScheduler.reconcile(this);
-        showToast("邮箱配置已保存");
-        return true;
     }
 
     private void testConfiguredProfile(boolean backup) {
+        if (visualTestMode) {
+            showToast("视觉测试状态不会发送邮件");
+            return;
+        }
         AppConfig config = AppConfig.load(this);
         String error = config.validateForForwarding();
+        if (error == null && backup) error = config.backupProfile().validate();
         if (error != null) {
             showGlassDialog(
                     "邮箱尚未就绪",
@@ -2119,11 +2238,19 @@ public final class MainActivity extends Activity {
                     "前往邮箱配置", () -> showPage(PAGE_EMAIL), "稍后再说");
             return;
         }
+        long retryAt = ForwardScheduler.authenticationRetryAt(this, backup);
+        if (retryAt > 0) {
+            showGlassDialog("通道仍在认证冷却中",
+                    DeliveryNotice.authentication(backup ? 0 : retryAt, backup ? retryAt : 0),
+                    "知道了", null, null);
+            return;
+        }
         testProfile(backup ? config.backupProfile() : config.primaryProfile(), backup);
     }
 
     private void testProfile(SmtpProfile profile, boolean backup) {
         String label = profile.name;
+        long revision = ForwardScheduler.authenticationRevision(this, backup);
         showToast("正在安全测试" + label + "…");
         executor.execute(() -> {
             String result;
@@ -2141,18 +2268,27 @@ public final class MainActivity extends Activity {
                 result = label + "测试邮件已被 SMTP 服务器接受";
                 success = true;
             } catch (MessagingException | RuntimeException error) {
-                result = label + "测试失败：" + SmtpFailure.describeForRecord(error)
+                if (SmtpFailure.isAuthenticationFailure(error)) {
+                    ForwardScheduler.pauseAuthentication(this, backup, revision, System.currentTimeMillis());
+                }
+                String outcome = SmtpFailure.mayHaveSubmitted(error) ? "测试结果不明"
+                        : error instanceof MessagingException
+                        && !SmtpFailure.acceptedRecipients((MessagingException) error).isEmpty()
+                        ? "测试仅部分收件地址被接受" : "测试失败";
+                result = label + outcome + "：" + SmtpFailure.describeForRecord(error)
                         + " · " + NetworkState.diagnosticSummary(this);
                 success = false;
             }
             AppConfig current = AppConfig.load(this);
             SmtpProfile latest = backup ? current.backupProfile() : current.primaryProfile();
-            if (!profile.sameDelivery(latest) || (backup && !current.backupEnabled)) {
+            if (!profile.sameDelivery(latest)) {
                 runOnUiThread(() -> showToast("邮箱配置已变化，请重新测试"));
                 return;
             }
-            if (success) {
-                ForwardScheduler.resetAuthenticationBackoff(this, backup);
+            if (success) ForwardScheduler.authenticationSucceeded(this, backup, revision);
+            if (backup && !current.usesBackup()) {
+                result += "。当前只使用主通道，未改变自动转发状态";
+            } else if (success) {
                 AppConfig.setSuccess(this, result);
                 int released = current.enabled ? ForwardScheduler.retryAllNow(this) : 0;
                 if (released > 0) {
@@ -2231,7 +2367,7 @@ public final class MainActivity extends Activity {
                             decision == MessageFilter.Decision.FORWARD ? "会转发" : "不会转发",
                             decision == MessageFilter.Decision.FORWARD
                                     ? "邮件正文预览：\n\n" + MessageFilter.transformBody(body.getText().toString(), config)
-                                    : "命中结果：" + decision.name(),
+                                    : SmsReceiver.decisionText(decision),
                             "知道了", null, null);
                 }, "取消");
     }
@@ -2244,7 +2380,8 @@ public final class MainActivity extends Activity {
         }
         showGlassDialog(
                 "清空待发送队列？",
-                "将删除 " + count + " 条尚未成功发送的加密短信、心跳或提醒，删除后无法恢复。",
+                "将取消 " + count + " 条待发消息的后续重试，删除后无法恢复。仍保留的历史会标为用户已取消。"
+                        + "已提交或正在发送的邮件仍可能送达。",
                 "确认删除", () -> {
                     try {
                         QueueDatabase.get(this).clear();
@@ -2325,7 +2462,7 @@ public final class MainActivity extends Activity {
         if (!health.connected) {
             showGlassDialog(
                     "当前网络不可用",
-                    health.networkLabel + "。请检查移动数据、WLAN、VPN 或私人 DNS；网络恢复后待发消息会自动补发。",
+                health.networkLabel + "。请检查移动数据、WLAN、VPN 或私人 DNS。联网后按转发设置和重试时间补发。",
                     "打开流量设置", this::openBackgroundDataSettings, "稍后处理");
             return;
         }
@@ -2908,12 +3045,13 @@ public final class MainActivity extends Activity {
             EditText username,
             EditText password,
             EditText from,
-            EditText recipients) {
+            EditText recipients,
+            boolean required) {
         int portValue;
         try {
             portValue = Integer.parseInt(port.getText().toString().trim());
         } catch (NumberFormatException error) {
-            showToast(name + " SMTP 端口必须是数字");
+            if (required) showToast(name + " SMTP 端口必须是数字");
             return null;
         }
         return new SmtpProfile(
@@ -3932,6 +4070,12 @@ public final class MainActivity extends Activity {
                 + (result.unknown > 0 ? "  ·  旧版未分类 " + result.unknown : ""), 13f, COLOR_MUTED, false);
         other.setGravity(Gravity.CENTER);
         page.addView(other, matchWrap());
+        String duplicates = SmsReceiver.duplicateSummary(this);
+        if (!duplicates.isEmpty()) {
+            TextView count = text(duplicates, 12.5f, COLOR_MUTED, false);
+            count.setGravity(Gravity.CENTER);
+            page.addView(count, matchWrap());
+        }
     }
 
     private List<HistoryItem> visualHistoryItems() {
@@ -3977,6 +4121,9 @@ public final class MainActivity extends Activity {
         ImageView statusIcon = new ImageView(this);
         Icon glyph = "SUCCESS".equals(item.status) ? MaterialCommunityIcons.mdi_check
                 : "FILTERED".equals(item.status) ? MaterialCommunityIcons.mdi_filter_outline
+                : "CANCELLED".equals(item.status) ? MaterialIcons.md_delete
+                : "OVERFLOW".equals(item.status) ? MaterialIcons.md_inbox
+                : "UNKNOWN".equals(item.status) ? MaterialIcons.md_help_outline
                 : MaterialCommunityIcons.mdi_refresh;
         statusIcon.setImageDrawable(icon(glyph, Color.WHITE, 19));
         orb.addView(statusIcon, new LinearLayout.LayoutParams(dp(22), dp(22)));
@@ -3994,20 +4141,16 @@ public final class MainActivity extends Activity {
         LinearLayout heading = new LinearLayout(this);
         heading.setGravity(Gravity.CENTER_VERTICAL);
         String displayedStatus = visualTestMode && item.id.startsWith("visual-")
-                ? visualHistoryStatus(item.status) : statusLabel(item.status);
+                ? visualHistoryStatus(item.status) : DeliveryTimeline.statusLabel(item.status);
         String displayedTime = visualTestMode && item.id.startsWith("visual-")
                 ? visualHistoryTime(item.id) : DeliveryTimeline.caption(item);
         heading.addView(text(displayedStatus + " · " + displayedTime,
                 13f, color, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (!"FILTERED".equals(item.status)) {
+        if (item.canRetryOrResend()) {
             boolean visualRow = visualTestMode && item.id.startsWith("visual-");
-            boolean actionableRealRow = !visualRow
-                    && (ForwardScheduler.isRetryOnlyHistoryStatus(item.status)
-                    || (item.contentAvailable && QueueItem.KIND_SMS.equals(item.kind)
-                    && ForwardScheduler.isExplicitHistoryResendStatus(item.status)));
             boolean actionableVisualRow = visualRow
                     && ("visual-2".equals(item.id) || "visual-4".equals(item.id));
-            if (actionableRealRow || actionableVisualRow) {
+            if (!visualRow || actionableVisualRow) {
                 heading.addView(historyRetryButton(item),
                         new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
             }
@@ -4026,7 +4169,8 @@ public final class MainActivity extends Activity {
         body.setEllipsize(TextUtils.TruncateAt.END);
         body.setPadding(0, dp(3), 0, dp(3));
         content.addView(body, matchWrap());
-        content.addView(text(item.detail, 11.5f, COLOR_MUTED, false));
+        content.addView(text(DeliveryTimeline.rowDetail(item), 11.5f,
+                "UNKNOWN".equals(item.status) ? COLOR_CINNABAR : COLOR_MUTED, false));
         content.setOnClickListener(view -> showGlassDialog(
                 "投递时间", text(DeliveryTimeline.detail(item), 14f, COLOR_MUTED, false),
                 "知道了", null, null));
@@ -4050,21 +4194,31 @@ public final class MainActivity extends Activity {
         resend.setMinHeight(dp(MIN_TOUCH_DP));
         resend.setPadding(dp(9), dp(2), dp(9), dp(2));
         resend.setOnClickListener(view -> {
-            if (item.id.startsWith("visual-")) {
+            if (visualTestMode || item.id.startsWith("visual-")) {
                 showToast("视觉测试记录不会写入发送队列");
             } else if (ForwardScheduler.isRetryOnlyHistoryStatus(item.status)) {
-                if (ForwardScheduler.retryNow(this, item.id)) {
-                    showToast("此条已设为立即重试");
+                AppConfig config = AppConfig.load(this);
+                String error = config.validateForForwarding();
+                if (!config.enabled || error != null) {
+                    showToast(!config.enabled ? "请先启用自动转发" : error);
+                } else if (ForwardScheduler.retryNow(this, item.id)) {
+                    showToast("已请求重试，通道认证冷却仍然有效");
                 } else {
                     showToast("发送状态已变化，本次没有重复转发");
                 }
                 showPage(PAGE_HISTORY);
-            } else if (QueueDatabase.get(this).requeue(item)) {
-                ForwardScheduler.schedule(this);
-                showToast("已重新加入加密发送队列");
-                showPage(PAGE_HISTORY);
-            } else {
-                showToast("此条已经在待发队列中");
+            } else if (item.canRetryOrResend()) {
+                showGlassDialog("确认重新转发？",
+                        "这条短信已被 SMTP 服务器接受。重新转发会按当前收件地址和策略再次发送，可能产生重复邮件。",
+                        "重新转发", () -> {
+                            if (QueueDatabase.get(this).requeue(item)) {
+                                ForwardScheduler.schedule(this);
+                                showToast("已重新加入加密发送队列");
+                            } else {
+                                showToast("未重复入队，请检查队列容量和当前记录状态");
+                            }
+                            showPage(PAGE_HISTORY);
+                        }, "取消");
             }
         });
         return resend;
@@ -4338,6 +4492,7 @@ public final class MainActivity extends Activity {
         bodyScroll.addView(content, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams bodyParams = matchWrap();
+        bodyParams.weight = 1f;
         panel.addView(bodyScroll, bodyParams);
 
         LinearLayout actions = new LinearLayout(this);
@@ -4474,7 +4629,7 @@ public final class MainActivity extends Activity {
 
     private static String visualHistoryStatus(String status) {
         if ("SUCCESS".equals(status)) return "已发送";
-        return statusLabel(status);
+        return DeliveryTimeline.statusLabel(status);
     }
 
     private static String visualHistoryTime(String id) {
@@ -4486,18 +4641,11 @@ public final class MainActivity extends Activity {
         return "--:--";
     }
 
-    private static String statusLabel(String status) {
-        if ("SUCCESS".equals(status)) return "SMTP 已接受";
-        if ("FILTERED".equals(status)) return "未转发";
-        if ("SENDING".equals(status)) return "发送中";
-        if ("RETRY_WAIT".equals(status)) return "等待重试";
-        return "待发送";
-    }
-
     private static int statusColor(String status) {
         if ("SUCCESS".equals(status)) return COLOR_JADE;
-        if ("FILTERED".equals(status)) return COLOR_MUTED;
-        if ("RETRY_WAIT".equals(status)) return COLOR_CINNABAR;
+        if ("FILTERED".equals(status) || "CANCELLED".equals(status)) return COLOR_MUTED;
+        if ("RETRY_WAIT".equals(status) || "OVERFLOW".equals(status)
+                || "UNKNOWN".equals(status)) return COLOR_CINNABAR;
         return Color.rgb(176, 118, 38);
     }
 }

@@ -2,7 +2,10 @@ package com.server.smsforwarder;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 final class SmtpProfile {
@@ -52,13 +55,24 @@ final class SmtpProfile {
             return Collections.emptyList();
         }
         List<String> result = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (String candidate : recipientsText.split("[\\r\\n,;，；]+")) {
             String trimmed = candidate.trim();
-            if (!trimmed.isEmpty()) {
+            if (!trimmed.isEmpty() && seen.add(recipientKey(trimmed))) {
                 result.add(trimmed);
             }
         }
         return result;
+    }
+
+    static String recipientKey(String recipient) {
+        // Match JavaMail's InternetAddress equality. Preserve the first spelling on the wire.
+        return recipient.trim().toLowerCase(Locale.ROOT);
+    }
+
+    SmtpProfile withRecipients(List<String> recipients) {
+        return new SmtpProfile(name, host, port, security, username, password, fromAddress,
+                String.join(",", recipients));
     }
 
     String validate() {

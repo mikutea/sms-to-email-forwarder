@@ -32,8 +32,8 @@ public final class ForwardWorker extends Worker {
                 return Result.success();
             }
             ForwardProcessor.ProcessResult result = ForwardProcessor.processReady(
-                    context, ForwardProcessor.MAX_LOCAL_BATCH, true);
-            if (result.hasReady || result.hasPending) {
+                    context, ForwardProcessor.MAX_LOCAL_BATCH, true, this::isStopped);
+            if (!result.paused && (result.hasReady || result.hasPending)) {
                 long startedAt = SystemClock.elapsedRealtime();
                 ForwardScheduler.awaitPersistence(
                         context, ForwardScheduler.scheduleSuccessor(context, result), startedAt);

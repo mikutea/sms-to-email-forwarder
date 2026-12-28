@@ -76,8 +76,11 @@ final class RuleConfig {
     }
 
     static RuleConfig load(Context context) {
+        return load(context, AppConfig.loadForReception(context));
+    }
+
+    static RuleConfig load(Context context, AppConfig legacy) {
         SharedPreferences preferences = prefs(context);
-        AppConfig legacy = AppConfig.load(context);
         return new RuleConfig(
                 preferences.getString(KEY_MODE, legacy.skipOtp ? MODE_NON_OTP : MODE_ALL),
                 preferences.getString(KEY_SENDER_ALLOW, legacy.senderAllowlist),

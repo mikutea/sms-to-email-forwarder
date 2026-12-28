@@ -16,6 +16,19 @@ import javax.mail.MessagingException;
 
 public final class SmtpFailureTest {
     @Test
+    public void distinguishesLostSendReplyFromConnectTimeoutWithoutPersistingRawDiagnostics() {
+        MessagingException timeout = new MessagingException("synthetic-private",
+                new SocketTimeoutException("synthetic-secret"));
+        assertFalse(SmtpFailure.mayHaveSubmitted(SmtpStageException.connect(timeout)));
+        assertFalse(SmtpFailure.mayHaveSubmitted(SmtpStageException.rejected(timeout)));
+        assertTrue(SmtpFailure.mayHaveSubmitted(SmtpStageException.send(timeout)));
+        String detail = SmtpFailure.describeForRecord(SmtpStageException.finalReplyLost(timeout));
+        assertTrue(detail.contains("DATA-ACK"));
+        assertTrue(detail.contains("重复"));
+        assertFalse(detail.contains("synthetic"));
+    }
+
+    @Test
     public void authenticationFailureIsActionableAndDoesNotEchoSecret() {
         String secret = "do-not-display-this-secret";
         AuthenticationFailedException error = new AuthenticationFailedException(secret);

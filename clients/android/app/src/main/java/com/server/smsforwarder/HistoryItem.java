@@ -18,6 +18,7 @@ final class HistoryItem {
     final long lastAttemptAt;
     final long succeededAt;
     final boolean contentAvailable;
+    final long nextAttemptAt;
 
     HistoryItem(
             String id,
@@ -65,6 +66,26 @@ final class HistoryItem {
             long lastAttemptAt,
             long succeededAt,
             boolean contentAvailable) {
+        this(id, receivedAt, sender, body, simSlot, status, attempts, detail, kind, localReceivedAt,
+                enqueuedAt, lastAttemptAt, succeededAt, contentAvailable, 0L);
+    }
+
+    HistoryItem(
+            String id,
+            long receivedAt,
+            String sender,
+            String body,
+            int simSlot,
+            String status,
+            int attempts,
+            String detail,
+            String kind,
+            long localReceivedAt,
+            long enqueuedAt,
+            long lastAttemptAt,
+            long succeededAt,
+            boolean contentAvailable,
+            long nextAttemptAt) {
         this.id = id;
         this.receivedAt = receivedAt;
         this.sender = sender;
@@ -79,5 +100,12 @@ final class HistoryItem {
         this.lastAttemptAt = lastAttemptAt;
         this.succeededAt = succeededAt;
         this.contentAvailable = contentAvailable;
+        this.nextAttemptAt = nextAttemptAt;
+    }
+
+    boolean canRetryOrResend() {
+        return ForwardScheduler.isRetryOnlyHistoryStatus(status)
+                || (contentAvailable && QueueItem.KIND_SMS.equals(kind)
+                && ForwardScheduler.isExplicitHistoryResendStatus(status));
     }
 }

@@ -18,6 +18,7 @@ final class QueueItem {
     final long localReceivedAt;
     final long readLinkGeneration;
     final long smtpAcceptedAt;
+    final String leaseToken;
 
     QueueItem(
             String id,
@@ -100,6 +101,15 @@ final class QueueItem {
             long localReceivedAt,
             long readLinkGeneration,
             long smtpAcceptedAt) {
+        this(id, kind, receivedAt, sender, body, simSlot, attempts, deliveredMask, bodyMatchClue,
+                localReceivedAt, readLinkGeneration, smtpAcceptedAt, "");
+    }
+
+    QueueItem(
+            String id, String kind, long receivedAt, String sender, String body, int simSlot,
+            int attempts, int deliveredMask, String bodyMatchClue, long localReceivedAt,
+            long readLinkGeneration, long smtpAcceptedAt, String leaseToken) {
+        this.leaseToken = leaseToken;
         this.id = id;
         this.kind = kind;
         this.receivedAt = receivedAt;

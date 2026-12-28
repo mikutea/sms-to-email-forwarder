@@ -163,20 +163,67 @@ final class SmsReadFeature {
             long receivedAt,
             long localReceivedAt,
             int simSlot) {
+        return enqueueIncomingSms(context, database, sender, transformedBody, originalBody,
+                receivedAt > 0L ? receivedAt : localReceivedAt, localReceivedAt, simSlot,
+                receivedAt <= 0L);
+    }
+
+    static QueueDatabase.EnqueueResult enqueueIncomingSms(
+            Context context,
+            QueueDatabase database,
+            String sender,
+            String transformedBody,
+            String originalBody,
+            long receivedAt,
+            long localReceivedAt,
+            int simSlot,
+            boolean timestampMissing) {
         synchronized (OPERATION_LOCK) {
-            boolean readLinkAvailable = canRetainReadMatchClue(
-                    isEnabled(context), hasNotificationAccess(context));
-            String clue = readLinkAvailable
-                    ? SmsNotificationMatcher.bodyMatchClue(originalBody) : "";
-            return database.enqueueSms(
-                    sender,
-                    transformedBody,
-                    clue,
-                    receivedAt,
-                    localReceivedAt,
-                    simSlot,
-                    readLinkAvailable ? currentGeneration(context) : 0L);
+            ReadLink link = prepareReadLink(originalBody,
+                    () -> isEnabled(context) && !isCleanupPending(context),
+                    () -> hasNotificationAccess(context),
+                    () -> currentGeneration(context));
+            // Keep opt-out and insertion mutually exclusive. Only optional linkage may fail
+            // silently. Propagate a failed queue transaction to the receiver for bounded retry.
+            return database.enqueueIncomingSms(sender, transformedBody, originalBody, link.clue,
+                    receivedAt, localReceivedAt, simSlot, link.generation, timestampMissing);
         }
+    }
+
+    interface Check {
+        boolean allowed();
+    }
+
+    interface Generation {
+        long current();
+    }
+
+    static final class ReadLink {
+        static final ReadLink NONE = new ReadLink("", 0L);
+        final String clue;
+        final long generation;
+
+        private ReadLink(String clue, long generation) {
+            this.clue = clue;
+            this.generation = generation;
+        }
+    }
+
+    static ReadLink prepareReadLink(
+            String originalBody, Check enabled, Check notificationAccess, Generation generation) {
+        try {
+            boolean optedIn = enabled.allowed();
+            boolean granted = optedIn && notificationAccess.allowed();
+            if (canRetainReadMatchClue(optedIn, granted)) {
+                long current = generation.current();
+                if (current > 0L) {
+                    return new ReadLink(SmsNotificationMatcher.bodyMatchClue(originalBody), current);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // A denied or unreadable notification setting never permits retaining a clue.
+        }
+        return ReadLink.NONE;
     }
 
     static void onForwardSuccess(Context context, QueueDatabase database, QueueItem item) {
@@ -187,6 +234,8 @@ final class SmsReadFeature {
                 if (QueueItem.KIND_SMS.equals(item.kind) && isEnabled(context)) {
                     if (!isEligibleForReadLink(item)) {
                         detail = "SMTP 服务器已接受邮件 · 手动重新转发不执行系统短信已读联动";
+                    } else if (item.readLinkGeneration <= 0L) {
+                        detail = "SMTP 服务器已接受邮件 · 系统短信未标记已读（接收时联动未启用或不可用）";
                     } else if (!hasCurrentReadLinkGeneration(context, item)) {
                         detail = "SMTP 服务器已接受邮件 · 系统短信未标记已读（发送期间曾关闭已读联动）";
                     } else if (!hasNotificationAccess(context)) {
@@ -227,11 +276,11 @@ final class SmsReadFeature {
             String id,
             PendingIntent actionIntent) throws PendingIntent.CanceledException {
         synchronized (OPERATION_LOCK) {
-            if (!canDispatchReadAction(
-                    isEnabled(context), hasNotificationAccess(context), true)) {
-                return false;
-            }
-            if (!database.consumeUnexpiredReadReceipt(id, System.currentTimeMillis())) {
+            boolean enabled = isEnabled(context);
+            boolean granted = enabled && hasNotificationAccess(context);
+            boolean hasReceipt = granted
+                    && database.consumeUnexpiredReadReceipt(id, System.currentTimeMillis());
+            if (!canDispatchReadAction(enabled, granted, hasReceipt)) {
                 return false;
             }
             actionIntent.send();

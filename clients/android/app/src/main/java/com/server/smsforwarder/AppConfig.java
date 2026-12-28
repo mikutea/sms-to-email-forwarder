@@ -48,6 +48,7 @@ final class AppConfig {
     final String smtpSecurity;
     final String smtpUsername;
     final String smtpPassword;
+    final boolean primaryPasswordUnreadable;
     final String fromAddress;
     final String recipient;
     final boolean backupEnabled;
@@ -56,6 +57,7 @@ final class AppConfig {
     final String backupSmtpSecurity;
     final String backupSmtpUsername;
     final String backupSmtpPassword;
+    final boolean backupPasswordUnreadable;
     final String backupFromAddress;
     final String backupRecipient;
     final String dispatchStrategy;
@@ -64,7 +66,7 @@ final class AppConfig {
     final boolean privacyConsent;
     final boolean enabled;
 
-    private AppConfig(
+    AppConfig(
             String smtpHost,
             int smtpPort,
             String smtpSecurity,
@@ -89,7 +91,8 @@ final class AppConfig {
         this.smtpPort = smtpPort;
         this.smtpSecurity = smtpSecurity;
         this.smtpUsername = smtpUsername;
-        this.smtpPassword = smtpPassword;
+        this.primaryPasswordUnreadable = smtpPassword == null;
+        this.smtpPassword = primaryPasswordUnreadable ? "" : smtpPassword;
         this.fromAddress = fromAddress;
         this.recipient = recipient;
         this.backupEnabled = backupEnabled;
@@ -97,7 +100,8 @@ final class AppConfig {
         this.backupSmtpPort = backupSmtpPort;
         this.backupSmtpSecurity = backupSmtpSecurity;
         this.backupSmtpUsername = backupSmtpUsername;
-        this.backupSmtpPassword = backupSmtpPassword;
+        this.backupPasswordUnreadable = backupSmtpPassword == null;
+        this.backupSmtpPassword = backupPasswordUnreadable ? "" : backupSmtpPassword;
         this.backupFromAddress = backupFromAddress;
         this.backupRecipient = backupRecipient;
         this.dispatchStrategy = dispatchStrategy;
@@ -107,22 +111,36 @@ final class AppConfig {
         this.enabled = enabled;
     }
 
+    // Broadcast handling only needs consent, the switch and legacy rule defaults. A broken
+    // credential or unavailable Keystore must not block receipt of a new SMS.
+    static AppConfig loadForReception(Context context) {
+        SharedPreferences prefs = prefs(context);
+        return new AppConfig("", 465, SECURITY_SSL_TLS, "", "", "", "",
+                false, "", 465, SECURITY_SSL_TLS, "", "", "", "", STRATEGY_PRIMARY_ONLY,
+                prefs.getString(KEY_ALLOWLIST, ""),
+                prefs.getBoolean(KEY_SKIP_OTP, true),
+                prefs.getBoolean(KEY_CONSENT, false),
+                prefs.getBoolean(KEY_ENABLED, false));
+    }
+
+    private static String readPassword(SharedPreferences prefs, String key) {
+        try {
+            return CryptoStore.decrypt(prefs.getString(key, ""));
+        } catch (IllegalStateException | ClassCastException unreadable) {
+            // Keep failures local to the affected channel. Reading settings must not overwrite
+            // the most recent delivery result or erase the encrypted value.
+            return null;
+        }
+    }
+
     static AppConfig load(Context context) {
         SharedPreferences prefs = prefs(context);
-        String password = "";
-        String backupPassword = "";
-        try {
-            password = CryptoStore.decrypt(prefs.getString(KEY_SMTP_PASSWORD, ""));
-            backupPassword = CryptoStore.decrypt(prefs.getString(KEY_BACKUP_SMTP_PASSWORD, ""));
-        } catch (IllegalStateException e) {
-            setStatus(context, "SMTP 授权码无法解密，请重新配置");
-        }
         return new AppConfig(
                 prefs.getString(KEY_SMTP_HOST, ""),
                 prefs.getInt(KEY_SMTP_PORT, 465),
                 prefs.getString(KEY_SMTP_SECURITY, SECURITY_SSL_TLS),
                 prefs.getString(KEY_SMTP_USERNAME, ""),
-                password,
+                readPassword(prefs, KEY_SMTP_PASSWORD),
                 prefs.getString(KEY_FROM_ADDRESS, ""),
                 prefs.getString(KEY_RECIPIENT, ""),
                 prefs.getBoolean(KEY_BACKUP_ENABLED, false),
@@ -130,7 +148,7 @@ final class AppConfig {
                 prefs.getInt(KEY_BACKUP_SMTP_PORT, 465),
                 prefs.getString(KEY_BACKUP_SMTP_SECURITY, SECURITY_SSL_TLS),
                 prefs.getString(KEY_BACKUP_SMTP_USERNAME, ""),
-                backupPassword,
+                readPassword(prefs, KEY_BACKUP_SMTP_PASSWORD),
                 prefs.getString(KEY_BACKUP_FROM_ADDRESS, ""),
                 prefs.getString(KEY_BACKUP_RECIPIENT, ""),
                 normalizeStrategy(prefs.getString(KEY_DISPATCH_STRATEGY, STRATEGY_FAILOVER)),
@@ -199,12 +217,30 @@ final class AppConfig {
             boolean skipOtp,
             boolean privacyConsent,
             boolean enabled) {
-        prefs(context).edit()
+        new AppConfig(smtpHost, smtpPort, smtpSecurity, smtpUsername, smtpPassword,
+                fromAddress, recipient, backupEnabled, backupSmtpHost, backupSmtpPort,
+                backupSmtpSecurity, backupSmtpUsername, backupSmtpPassword, backupFromAddress,
+                backupRecipient, normalizeStrategy(dispatchStrategy), senderAllowlist, skipOtp,
+                privacyConsent, enabled).persist(context);
+    }
+
+    AppConfig withMail(SmtpProfile primary, boolean enableBackup, SmtpProfile backup, String strategy) {
+        boolean keepUnreadableBackup = backupPasswordUnreadable && backup.sameLogin(backupProfile())
+                && !usesBackup(enableBackup, strategy);
+        return new AppConfig(primary.host, primary.port, primary.security, primary.username,
+                primary.password, primary.fromAddress, primary.recipientsText,
+                enableBackup, backup.host, backup.port, backup.security, backup.username,
+                keepUnreadableBackup ? null : backup.password, backup.fromAddress,
+                backup.recipientsText, normalizeStrategy(strategy), senderAllowlist, skipOtp,
+                true, enabled);
+    }
+
+    void persist(Context context) {
+        SharedPreferences.Editor editor = prefs(context).edit()
                 .putString(KEY_SMTP_HOST, smtpHost.trim())
                 .putInt(KEY_SMTP_PORT, smtpPort)
                 .putString(KEY_SMTP_SECURITY, smtpSecurity)
                 .putString(KEY_SMTP_USERNAME, smtpUsername.trim())
-                .putString(KEY_SMTP_PASSWORD, CryptoStore.encrypt(smtpPassword))
                 .putString(KEY_FROM_ADDRESS, fromAddress.trim())
                 .putString(KEY_RECIPIENT, recipient.trim())
                 .putBoolean(KEY_BACKUP_ENABLED, backupEnabled)
@@ -212,15 +248,20 @@ final class AppConfig {
                 .putInt(KEY_BACKUP_SMTP_PORT, backupSmtpPort)
                 .putString(KEY_BACKUP_SMTP_SECURITY, backupSmtpSecurity)
                 .putString(KEY_BACKUP_SMTP_USERNAME, backupSmtpUsername.trim())
-                .putString(KEY_BACKUP_SMTP_PASSWORD, CryptoStore.encrypt(backupSmtpPassword))
                 .putString(KEY_BACKUP_FROM_ADDRESS, backupFromAddress.trim())
                 .putString(KEY_BACKUP_RECIPIENT, backupRecipient.trim())
                 .putString(KEY_DISPATCH_STRATEGY, normalizeStrategy(dispatchStrategy))
                 .putString(KEY_ALLOWLIST, senderAllowlist.trim())
                 .putBoolean(KEY_SKIP_OTP, skipOtp)
                 .putBoolean(KEY_CONSENT, privacyConsent)
-                .putBoolean(KEY_ENABLED, enabled)
-                .apply();
+                .putBoolean(KEY_ENABLED, enabled);
+        if (!primaryPasswordUnreadable) {
+            editor.putString(KEY_SMTP_PASSWORD, CryptoStore.encrypt(smtpPassword));
+        }
+        if (!backupPasswordUnreadable) {
+            editor.putString(KEY_BACKUP_SMTP_PASSWORD, CryptoStore.encrypt(backupSmtpPassword));
+        }
+        editor.apply();
     }
 
     SmtpProfile primaryProfile() {
@@ -247,15 +288,37 @@ final class AppConfig {
                 backupRecipient);
     }
 
+    static boolean usesBackup(boolean enabled, String strategy) {
+        return enabled && !STRATEGY_PRIMARY_ONLY.equals(strategy);
+    }
+
+    boolean usesBackup() {
+        return usesBackup(backupEnabled, dispatchStrategy);
+    }
+
+    boolean deliveryChangedFrom(AppConfig previous) {
+        return !primaryProfile().sameDelivery(previous.primaryProfile())
+                || backupEnabled != previous.backupEnabled
+                || !dispatchStrategy.equals(previous.dispatchStrategy)
+                || (usesBackup() && !backupProfile().sameDelivery(previous.backupProfile()));
+    }
+
+    boolean shouldRetryAfter(AppConfig previous) {
+        return enabled && privacyConsent
+                && (!previous.enabled || !previous.privacyConsent || deliveryChangedFrom(previous));
+    }
+
     String validateForForwarding() {
         if (!privacyConsent) {
             return "请先确认短信隐私转发风险";
         }
+        if (primaryPasswordUnreadable) return "主通道 SMTP 授权码无法解密，请重新填写";
         String primaryError = primaryProfile().validate();
         if (primaryError != null) {
             return primaryError;
         }
-        if (backupEnabled) {
+        if (usesBackup()) {
+            if (backupPasswordUnreadable) return "备用通道 SMTP 授权码无法解密，请重新填写";
             return backupProfile().validate();
         }
         return null;

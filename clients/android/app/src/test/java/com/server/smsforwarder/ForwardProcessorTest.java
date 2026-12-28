@@ -9,6 +9,18 @@ import org.junit.Test;
 
 public final class ForwardProcessorTest {
     @Test
+    public void uncertainDeliveryHasItsOwnProtectedRetryWindowEvenWithAFasterBackup() {
+        assertEquals(300_000L, ForwardProcessor.retryDelay(1, "UNCERTAIN", true));
+        assertEquals(600_000L, ForwardProcessor.retryDelay(2, "UNCERTAIN", false));
+        assertEquals(ForwardProcessor.MAX_RETRY_MS,
+                ForwardProcessor.retryDelay(100, "UNCERTAIN", true));
+        ForwardProcessor.Failure unknown = new ForwardProcessor.Failure(300_000L, "unknown", true);
+        ForwardProcessor.Failure early = new ForwardProcessor.Failure(15_000L, "dns");
+        assertSame(unknown, ForwardProcessor.Failure.earlier(early, unknown));
+        assertSame(unknown, ForwardProcessor.Failure.earlier(unknown, early));
+    }
+
+    @Test
     public void retryDelayUsesExponentialBackoffWithCap() {
         assertEquals(30_000L, ForwardProcessor.retryDelay(1, false));
         assertEquals(60_000L, ForwardProcessor.retryDelay(2, false));

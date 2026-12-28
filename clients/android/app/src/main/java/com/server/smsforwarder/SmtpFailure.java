@@ -17,8 +17,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import javax.mail.AuthenticationFailedException;
+import javax.mail.Address;
 import javax.mail.MessagingException;
 import javax.mail.SendFailedException;
+import javax.mail.internet.InternetAddress;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
 
@@ -64,8 +66,37 @@ final class SmtpFailure {
     }
 
     static String describeForRecord(Throwable error) {
-        return describe(error) + "（诊断码 " + diagnosticCode(error)
+        String detail = mayHaveSubmitted(error)
+                ? "未能确认服务器是否已接受邮件，重试可能重复" : describe(error);
+        return detail + "（诊断码 " + diagnosticCode(error)
                 + safeDiagnosticContext(error) + "）";
+    }
+
+    static boolean mayHaveSubmitted(Throwable error) {
+        for (Throwable cause : exceptionGraph(error)) {
+            if (cause instanceof SmtpStageException) {
+                return ((SmtpStageException) cause).uncertain();
+            }
+        }
+        // For senders without protocol hooks, do not fail over blindly on a lost connection.
+        String code = diagnosticCode(error);
+        return "TIMEOUT".equals(code) || "CONNECTION-RESET".equals(code)
+                || "CONNECTION-CLOSED".equals(code);
+    }
+
+    static List<String> acceptedRecipients(MessagingException error) {
+        List<String> accepted = new ArrayList<>();
+        for (Throwable cause : exceptionGraph(error)) {
+            if (!(cause instanceof SendFailedException)) continue;
+            Address[] sent = ((SendFailedException) cause).getValidSentAddresses();
+            if (sent == null) continue;
+            for (Address address : sent) {
+                if (address instanceof InternetAddress) {
+                    accepted.add(((InternetAddress) address).getAddress());
+                }
+            }
+        }
+        return accepted;
     }
 
     static boolean isAuthenticationFailure(Throwable error) {

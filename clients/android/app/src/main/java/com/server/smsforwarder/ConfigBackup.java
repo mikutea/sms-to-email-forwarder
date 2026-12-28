@@ -54,9 +54,10 @@ final class ConfigBackup {
         }
         SmtpProfile importedPrimary = profileFromJson("主通道", primary);
         boolean backupEnabled = root.optBoolean("backupEnabled", false);
+        String strategy = root.optString("dispatchStrategy", AppConfig.STRATEGY_FAILOVER);
         SmtpProfile importedBackup = profileFromJson("备用通道", backup);
         String profileError = importedPrimary.validateForImport();
-        if (profileError == null && backupEnabled) {
+        if (profileError == null && AppConfig.usesBackup(backupEnabled, strategy)) {
             profileError = importedBackup.validateForImport();
         }
         if (profileError != null) {
@@ -94,6 +95,9 @@ final class ConfigBackup {
         // All untrusted JSON is parsed and validated before the first preference is
         // changed. A malformed backup therefore cannot erase an existing password
         // or leave forwarding in a partially imported state.
+        // A legacy delivery mask must be bound to the original recipients before import.
+        // Never fall back to a read-only database after a failed upgrade.
+        QueueDatabase.get(context).getWritableDatabase();
         AppConfig old = AppConfig.load(context);
         AppConfig.save(
                 context,
@@ -104,7 +108,7 @@ final class ConfigBackup {
                 importedBackup.host, importedBackup.port, importedBackup.security,
                 importedBackup.username, "", importedBackup.fromAddress,
                 importedBackup.recipientsText,
-                root.optString("dispatchStrategy", AppConfig.STRATEGY_FAILOVER),
+                strategy,
                 old.senderAllowlist, true, false, false);
         if (importedRules != null) {
             RuleConfig.save(context, importedRules);

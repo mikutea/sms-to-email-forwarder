@@ -6,6 +6,20 @@ import org.junit.Test;
 
 public final class SmtpProfileTest {
     @Test
+    public void duplicatesPreserveFirstAddressSpellingAndOrderWithoutDroppingPlusTags() {
+        SmtpProfile profile = new SmtpProfile(
+                "主通道", "mail.example.invalid", 465, AppConfig.SECURITY_SSL_TLS,
+                "synthetic", "", "from@example.invalid",
+                " One@example.invalid，one@EXAMPLE.INVALID；two@example.invalid\n"
+                        + "one+tag@example.invalid;two@example.invalid");
+        assertEquals(java.util.Arrays.asList(
+                "One@example.invalid", "two@example.invalid", "one+tag@example.invalid"),
+                profile.recipients());
+        assertEquals("two@example.invalid",
+                profile.withRecipients(profile.recipients().subList(1, 2)).recipientsText);
+    }
+
+    @Test
     public void parsesMultipleRecipientsAndRejectsInvalidAddress() {
         SmtpProfile valid = new SmtpProfile(
                 "主通道",

@@ -7,6 +7,7 @@ final class HistoryPage {
     static final int SIZE = 20;
     final List<HistoryItem> items;
     final int pending;
+    final boolean nearCapacity;
     final long filtered;
     final long sms;
     final long heartbeats;
@@ -17,6 +18,7 @@ final class HistoryPage {
         LocalDayWindow today = LocalDayWindow.containing(System.currentTimeMillis(), TimeZone.getDefault());
         items = db.historyPage(filter, SIZE + 1, offset);
         pending = db.count();
+        nearCapacity = db.shouldWarnCapacity();
         filtered = db.filteredCount();
         sms = count(db, today, QueueItem.KIND_SMS);
         heartbeats = count(db, today, QueueItem.KIND_HEARTBEAT);

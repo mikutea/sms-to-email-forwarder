@@ -212,6 +212,43 @@ public final class DeliveryQueueAndroidTest {
         assertTrue(queue.hasReady(now + 3_600_000));
     }
 
+    @Test public void lateReopenWithoutEitherBootReadingKeepsExpiredDeadlines() {
+        long hour = 3_600_000L;
+        enqueue(1);
+        for (int[] boots : new int[][]{{-1,-1}, {41,-1}, {-1,42}}) {
+            // A day-old anchor, a reboot and a late launch. Uptime alone looks increasing.
+            db.execSQL("UPDATE queue_clock SET wall=?,elapsed=?,boot=?",
+                    new Object[]{now - 26 * hour, hour, boots[0]});
+            db.execSQL("UPDATE pending_messages SET next_attempt_at=?,lease_until=?",
+                    new Object[]{now - 2 * hour, now - hour});
+            QueueClock.reconcile(db, now, 2 * hour, boots[1]);
+            assertTrue(queue.hasReady(now));
+            assertEquals(now - 2 * hour, DatabaseUtils.longForQuery(db,
+                    "SELECT next_attempt_at FROM pending_messages", null));
+            assertEquals(now - hour, DatabaseUtils.longForQuery(db,
+                    "SELECT lease_until FROM pending_messages", null));
+            // A subsequent live reconciliation must not apply the skipped shift.
+            QueueClock.reconcile(db, now + 1000, 2 * hour + 1000);
+            assertTrue(queue.hasReady(now));
+        }
+    }
+
+    @Test public void reopeningRefreshesAnUnavailableCounterEvenWithoutClockSkew() {
+        db.execSQL("UPDATE queue_clock SET wall=?, elapsed=1000, boot=41", new Object[]{now});
+        QueueClock.reconcile(db, now + 1000, 2000, -1);
+        assertEquals(-1, DatabaseUtils.longForQuery(db, "SELECT boot FROM queue_clock", null));
+        assertEquals(now + 1000, DatabaseUtils.longForQuery(db, "SELECT wall FROM queue_clock", null));
+    }
+
+    @Test public void verifiedForwardCorrectionPreservesRemainingBackoff() {
+        enqueue(1);
+        queue.markRetry(claim(), 1, now + 60_000, "synthetic");
+        db.execSQL("UPDATE queue_clock SET wall=?, elapsed=1000, boot=41", new Object[]{now});
+        QueueClock.reconcile(db, now + 3_610_000, 11_000L, 41);
+        assertFalse(queue.hasReady(now + 3_659_999));
+        assertTrue(queue.hasReady(now + 3_660_000));
+    }
+
     @Test public void replayProtectionSurvivesBackwardClockAdjustment() {
         enqueue(1);
         QueueItem item = claim();

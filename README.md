@@ -20,11 +20,15 @@ Android 6.0 and later are supported. APK-compatible HarmonyOS devices require de
 
 雁笺是一款面向自有 Android / 鸿蒙 2–4 设备的短信转邮箱应用。新短信在手机本地进入加密队列，再直连用户自己的 SMTP 服务；不需要第三方中继服务器、Root 或无障碍权限。可选的“成功后标记已读”默认关闭，只有用户主动授予系统通知使用权后才工作，且不作为短信接收来源。
 
-> 当前稳定版：`v1.1.1`。正式版与 Beta 使用同一签名，可覆盖安装并保留本机配置。厂商启动管理不存在普通 App 可统一弹出的标准授权框，雁笺会打开设备可用的系统入口，并在返回后立即确认结果。
+## 下载与升级
 
-[下载最新稳定版 APK](https://github.com/mikutea/sms-to-email-forwarder/releases/latest/download/yanjian-v1.1.1.apk) · [查看发布说明](docs/release-notes/1.1.1.md) · [安装与后台设置](docs/harmonyos-4-install.md)
+[下载正式版 v1.1.1 APK](https://github.com/mikutea/sms-to-email-forwarder/releases/download/v1.1.1/yanjian-v1.1.1.apk) · [校验文件与签名证书](https://github.com/mikutea/sms-to-email-forwarder/releases/tag/v1.1.1) · [发布说明](docs/release-notes/1.1.1.md) · [安装与后台设置](docs/harmonyos-4-install.md)
 
-> 当前测试版为 [`v1.2.0-beta.1`](https://github.com/mikutea/sms-to-email-forwarder/releases/tag/v1.2.0-beta.1)。[下载 Beta APK](https://github.com/mikutea/sms-to-email-forwarder/releases/download/v1.2.0-beta.1/yanjian-v1.2.0-beta.1.apk) · [查看测试版说明](docs/release-notes/1.2.0-beta.1.md)。从官方 v1.1.1 升级请直接覆盖安装，保留原有邮箱配置、规则、队列和本机记录。请勿卸载或清除应用数据。数据库升级后不支持直接降级到 v1.1.1。
+使用官方 `v1.1.0` 或 `v1.1.1-beta.1` 至 `v1.1.1-beta.8` 的用户可直接覆盖安装 `v1.1.1`，保留邮箱配置、规则、队列和本机记录。
+
+> **已安装 v1.2.0-beta.1 的用户请保留现有安装。** 该版本已升级本机数据库，不支持直接降级至 `v1.1.1`。请勿卸载或清除应用数据。可查阅[旧版记录与试投说明](docs/release-notes/1.2.0-beta.1.md)。
+
+`main` 保留后续开发代码。要查看正式版对应的源码，请使用 [v1.1.1 标签](https://github.com/mikutea/sms-to-email-forwarder/tree/v1.1.1)。
 
 ## 应用截图
 
@@ -92,7 +96,7 @@ SIM 新短信
 1. 安装正式版 APK，在“设置 → 邮箱通道”填写 SMTP 主机、端口、用户名、授权码、发件与收件邮箱。
 2. 发送 SMTP 测试邮件；不要把网页登录密码当作授权码。
 3. 确认短信外发隐私风险，启用自动转发并授予接收短信权限。
-4. 在“设置 → 后台授权”完成短信、忽略电池优化和厂商启动管理；返回雁笺后确认一次厂商设置。
+4. 在“设置 → 后台授权”完成短信、忽略电池优化和厂商启动管理。不同机型的启动管理入口可能不同，请按应用提示打开系统设置，返回雁笺后确认一次厂商设置。
 5. 进入“锁屏试投”，用一条真实短信完成亮屏、锁屏、Wi-Fi、移动网络和断网补发验收。
 6. 所有离家条件均通过后，再开启旅行守护。
 
